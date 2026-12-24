@@ -120,7 +120,7 @@ public sealed class CollectingAdapter : BaseAdapter
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
         };
         tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
-        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        if (bold) tv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         int pad = UiKit.Dp(_ctx, 2);
         tv.SetPadding(pad, 0, pad, 0);
         return tv;
@@ -238,7 +238,7 @@ public sealed class ReadingAdapter : BaseAdapter
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
         };
         tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
-        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        if (bold) tv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         int pad = UiKit.Dp(_ctx, 2);
         tv.SetPadding(pad, 0, pad, 0);
         return tv;
@@ -370,7 +370,7 @@ public sealed class ReportRowAdapter : BaseAdapter
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
         };
         tv.SetTextSize(ComplexUnitType.Sp, 11.8f);
-        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        if (bold) tv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         int pad = UiKit.Dp(_ctx, 2);
         tv.SetPadding(pad, 0, pad, 0);
         return tv;
@@ -470,7 +470,7 @@ public sealed class SettlementAdapter : BaseAdapter
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
         };
         tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
-        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        if (bold) tv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         int pad = UiKit.Dp(_ctx, 2);
         tv.SetPadding(pad, 0, pad, 0);
         return tv;

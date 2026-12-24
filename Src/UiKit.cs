@@ -112,7 +112,7 @@ public static class UiKit
         var ll = new LinearLayout(ctx)
         {
             Orientation = Android.Widget.Orientation.Vertical,
-            LayoutDirection = LayoutDirection.Rtl
+            LayoutDirection = Android.Views.LayoutDirection.Rtl
         };
         if (padDp > 0)
         {
@@ -134,7 +134,7 @@ public static class UiKit
         var ll = new LinearLayout(ctx)
         {
             Orientation = Android.Widget.Orientation.Horizontal,
-            LayoutDirection = LayoutDirection.Rtl
+            LayoutDirection = Android.Views.LayoutDirection.Rtl
         };
         if (padDp > 0)
         {
@@ -163,7 +163,7 @@ public static class UiKit
         };
         tv.SetTextColor(color);
         tv.SetTextSize(ComplexUnitType.Sp, sp);
-        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        if (bold) tv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         return tv;
     }
 
@@ -190,11 +190,10 @@ public static class UiKit
         var btn = new Button(ctx)
         {
             Text = text,
-            AllCaps = false
         };
         btn.SetTextColor(fg);
         btn.SetTextSize(ComplexUnitType.Sp, sp);
-        btn.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        btn.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         btn.Background = RoundedBg(ctx, bg, radiusDp);
         int ph = Dp(ctx, 12), pv = Dp(ctx, 7);
         btn.SetPadding(ph, pv, ph, pv);
@@ -211,7 +210,7 @@ public static class UiKit
             Gravity = GravityFlags.Center
         };
         tv.SetTextSize(ComplexUnitType.Sp, 12f);
-        tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, active ? TypefaceStyle.Bold : TypefaceStyle.Normal));
+        tv.SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
         tv.SetTextColor(active ? Color.White : t.Text);
         tv.Background = RoundedBg(ctx, active ? t.Primary : t.CardAlt, 18, active ? t.Primary : t.Border, 1);
         int ph = Dp(ctx, 12), pv = Dp(ctx, 6);
