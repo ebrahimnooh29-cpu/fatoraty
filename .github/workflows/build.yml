@@ -1,0 +1,68 @@
+name: Build Fatoraty Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Restore dependencies
+        run: dotnet restore FatoratyApp.csproj
+
+      - name: Detect keystore availability
+        id: ks
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Debug APK (ready to install)
+        if: steps.ks.outputs.signed != 'true'
+        run: |
+          dotnet build FatoratyApp.csproj -f net10.0-android -c Debug
+          mkdir -p output_apk
+          find bin/Debug/net10.0-android -name "*-Signed.apk" -exec cp {} output_apk/Fatoraty-Debug.apk \;
+          if [ ! -f output_apk/Fatoraty-Debug.apk ]; then
+            find bin/Debug/net10.0-android -name "*.apk" | head -n 1 | xargs -I {} cp {} output_apk/Fatoraty-Debug.apk
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.ks.outputs.signed == 'true'
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          dotnet publish FatoratyApp.csproj -f net10.0-android -c Release \
+            -p:AndroidKeyStore=true \
+            -p:AndroidSigningKeyStore=release.keystore \
+            -p:AndroidSigningStorePass="$KEYSTORE_PASSWORD" \
+            -p:AndroidSigningKeyAlias="$KEY_ALIAS" \
+            -p:AndroidSigningKeyPass="$KEY_PASSWORD"
+          mkdir -p output_apk
+          find bin/Release/net10.0-android -name "*-Signed.apk" -exec cp {} output_apk/Fatoraty-Release.apk \;
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fatoraty-APK
+          path: output_apk/*.apk

@@ -1,0 +1,478 @@
+#pragma warning disable CA1422
+
+using Android.Content;
+using Android.Graphics;
+using Android.Util;
+using Android.Views;
+using Android.Widget;
+
+namespace FatoratyApp;
+
+public sealed class CollectingAdapter : BaseAdapter
+{
+    private readonly Context _ctx;
+    private AppTheme _theme;
+    private bool _arabicDigits;
+    private List<CollectingRow> _items = new();
+
+    public CollectingAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    {
+        _ctx = ctx;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+    }
+
+    public void UpdateData(List<CollectingRow> items, AppTheme theme, bool arabicDigits)
+    {
+        _items = items;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+        NotifyDataSetChanged();
+    }
+
+    public CollectingRow GetRow(int position) => _items[position];
+    public override int Count => _items.Count;
+    public override Java.Lang.Object GetItem(int position) => position;
+    public override long GetItemId(int position) => _items[position].Id;
+
+    private sealed class Holder : Java.Lang.Object
+    {
+        public TextView IdTv = null!;
+        public TextView NameTv = null!;
+        public TextView BillTv = null!;
+        public TextView PaidTv = null!;
+        public TextView RemTv = null!;
+    }
+
+    public override View GetView(int position, View? convertView, ViewGroup? parent)
+    {
+        Holder h;
+        LinearLayout row;
+        if (convertView is LinearLayout existing && existing.Tag is Holder eh)
+        {
+            row = existing;
+            h = eh;
+        }
+        else
+        {
+            row = UiKit.HBox(_ctx);
+            int pv = UiKit.Dp(_ctx, 10);
+            int ph = UiKit.Dp(_ctx, 6);
+            row.SetPadding(ph, pv, ph, pv);
+            row.SetGravity(GravityFlags.CenterVertical);
+
+            h = new Holder
+            {
+                IdTv = MakeCell(0.9f, GravityFlags.Center, false),
+                NameTv = MakeCell(2.9f, GravityFlags.Right | GravityFlags.CenterVertical, false),
+                BillTv = MakeCell(1.25f, GravityFlags.Center, false),
+                PaidTv = MakeCell(1.25f, GravityFlags.Center, true),
+                RemTv = MakeCell(1.25f, GravityFlags.Center, false)
+            };
+            row.AddView(h.IdTv);
+            row.AddView(h.NameTv);
+            row.AddView(h.BillTv);
+            row.AddView(h.PaidTv);
+            row.AddView(h.RemTv);
+            row.Tag = h;
+        }
+
+        var item = _items[position];
+        Color bg = item.State == "1"
+            ? _theme.RowStopped
+            : (position % 2 == 0 ? _theme.RowEven : _theme.RowOdd);
+        row.SetBackgroundColor(bg);
+
+        h.IdTv.SetTextColor(_theme.Muted);
+        h.IdTv.Text = ArabicUtils.FormatNum(item.Id, _arabicDigits);
+
+        string nameDisplay = item.Name;
+        if (!string.IsNullOrEmpty(item.Note)) nameDisplay += " 📝";
+        if (item.State == "1") nameDisplay += " (موقوف)";
+        h.NameTv.SetTextColor(_theme.Text);
+        h.NameTv.Text = nameDisplay;
+
+        h.BillTv.SetTextColor(_theme.Text);
+        h.BillTv.Text = ArabicUtils.FormatNum(item.Bill, _arabicDigits);
+
+        if (item.Paid > 0)
+        {
+            h.PaidTv.SetTextColor(_theme.Success);
+            h.PaidTv.Text = ArabicUtils.FormatNum(item.Paid, _arabicDigits) + " 🔒";
+        }
+        else
+        {
+            h.PaidTv.SetTextColor(_theme.Muted);
+            h.PaidTv.Text = "";
+        }
+
+        h.RemTv.SetTextColor(item.Remaining > 0 ? _theme.Text : _theme.Success);
+        h.RemTv.Text = ArabicUtils.FormatNum(item.Remaining, _arabicDigits);
+
+        return row;
+    }
+
+    private TextView MakeCell(float weight, GravityFlags gravity, bool bold)
+    {
+        var tv = new TextView(_ctx)
+        {
+            Gravity = gravity,
+            LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
+        };
+        tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
+        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        int pad = UiKit.Dp(_ctx, 2);
+        tv.SetPadding(pad, 0, pad, 0);
+        return tv;
+    }
+}
+
+public sealed class ReadingAdapter : BaseAdapter
+{
+    private readonly Context _ctx;
+    private AppTheme _theme;
+    private bool _arabicDigits;
+    private List<ReadingRow> _items = new();
+
+    public ReadingAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    {
+        _ctx = ctx;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+    }
+
+    public void UpdateData(List<ReadingRow> items, AppTheme theme, bool arabicDigits)
+    {
+        _items = items;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+        NotifyDataSetChanged();
+    }
+
+    public ReadingRow GetRow(int position) => _items[position];
+    public override int Count => _items.Count;
+    public override Java.Lang.Object GetItem(int position) => position;
+    public override long GetItemId(int position) => _items[position].Id;
+
+    private sealed class Holder : Java.Lang.Object
+    {
+        public TextView IdTv = null!;
+        public TextView NameTv = null!;
+        public TextView PrevTv = null!;
+        public TextView CurrTv = null!;
+        public TextView UsageTv = null!;
+    }
+
+    public override View GetView(int position, View? convertView, ViewGroup? parent)
+    {
+        Holder h;
+        LinearLayout row;
+        if (convertView is LinearLayout existing && existing.Tag is Holder eh)
+        {
+            row = existing;
+            h = eh;
+        }
+        else
+        {
+            row = UiKit.HBox(_ctx);
+            int pv = UiKit.Dp(_ctx, 10);
+            int ph = UiKit.Dp(_ctx, 6);
+            row.SetPadding(ph, pv, ph, pv);
+            row.SetGravity(GravityFlags.CenterVertical);
+
+            h = new Holder
+            {
+                IdTv = MakeCell(0.9f, GravityFlags.Center, false),
+                NameTv = MakeCell(3.0f, GravityFlags.Right | GravityFlags.CenterVertical, false),
+                PrevTv = MakeCell(1.1f, GravityFlags.Center, false),
+                CurrTv = MakeCell(1.1f, GravityFlags.Center, true),
+                UsageTv = MakeCell(0.95f, GravityFlags.Center, false)
+            };
+            row.AddView(h.IdTv);
+            row.AddView(h.NameTv);
+            row.AddView(h.PrevTv);
+            row.AddView(h.CurrTv);
+            row.AddView(h.UsageTv);
+            row.Tag = h;
+        }
+
+        var item = _items[position];
+        Color bg = item.State == "1"
+            ? _theme.RowStopped
+            : (position % 2 == 0 ? _theme.RowEven : _theme.RowOdd);
+        row.SetBackgroundColor(bg);
+
+        h.IdTv.SetTextColor(_theme.Muted);
+        h.IdTv.Text = ArabicUtils.FormatNum(item.Id, _arabicDigits);
+
+        string nm = item.Name + (item.State == "1" ? " (موقوف)" : "");
+        h.NameTv.SetTextColor(_theme.Text);
+        h.NameTv.Text = nm;
+
+        h.PrevTv.SetTextColor(_theme.Text);
+        h.PrevTv.Text = ArabicUtils.FormatNum(item.PrevReading, _arabicDigits);
+
+        if (item.CurrentReading.HasValue)
+        {
+            h.CurrTv.SetTextColor(_theme.Success);
+            h.CurrTv.Text = ArabicUtils.FormatNum(item.CurrentReading.Value, _arabicDigits);
+            h.UsageTv.SetTextColor(_theme.Warning);
+            h.UsageTv.Text = ArabicUtils.FormatNum(item.Usage, _arabicDigits);
+        }
+        else
+        {
+            h.CurrTv.SetTextColor(_theme.Muted);
+            h.CurrTv.Text = "—";
+            h.UsageTv.SetTextColor(_theme.Muted);
+            h.UsageTv.Text = "—";
+        }
+
+        return row;
+    }
+
+    private TextView MakeCell(float weight, GravityFlags gravity, bool bold)
+    {
+        var tv = new TextView(_ctx)
+        {
+            Gravity = gravity,
+            LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
+        };
+        tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
+        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        int pad = UiKit.Dp(_ctx, 2);
+        tv.SetPadding(pad, 0, pad, 0);
+        return tv;
+    }
+}
+
+public sealed class ReportRowAdapter : BaseAdapter
+{
+    private readonly Context _ctx;
+    private AppTheme _theme;
+    private bool _arabicDigits;
+    private string _reportType = "all";
+    private List<ReportRowItem> _items = new();
+
+    public ReportRowAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    {
+        _ctx = ctx;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+    }
+
+    public void UpdateData(List<ReportRowItem> items, string reportType, AppTheme theme, bool arabicDigits)
+    {
+        _items = items;
+        _reportType = reportType;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+        NotifyDataSetChanged();
+    }
+
+    public override int Count => _items.Count;
+    public override Java.Lang.Object GetItem(int position) => position;
+    public override long GetItemId(int position) => position;
+
+    private sealed class Holder : Java.Lang.Object
+    {
+        public TextView C1 = null!;
+        public TextView C2 = null!;
+        public TextView C3 = null!;
+        public TextView C4 = null!;
+        public TextView C5 = null!;
+    }
+
+    public override View GetView(int position, View? convertView, ViewGroup? parent)
+    {
+        Holder h;
+        LinearLayout row;
+        if (convertView is LinearLayout existing && existing.Tag is Holder eh)
+        {
+            row = existing;
+            h = eh;
+        }
+        else
+        {
+            row = UiKit.HBox(_ctx);
+            int pv = UiKit.Dp(_ctx, 8);
+            int ph = UiKit.Dp(_ctx, 5);
+            row.SetPadding(ph, pv, ph, pv);
+            row.SetGravity(GravityFlags.CenterVertical);
+
+            h = new Holder
+            {
+                C1 = MakeCell(1.0f, GravityFlags.Center, false),
+                C2 = MakeCell(2.5f, GravityFlags.Right | GravityFlags.CenterVertical, false),
+                C3 = MakeCell(1.1f, GravityFlags.Center, false),
+                C4 = MakeCell(1.1f, GravityFlags.Center, true),
+                C5 = MakeCell(1.1f, GravityFlags.Center, false)
+            };
+            row.AddView(h.C1);
+            row.AddView(h.C2);
+            row.AddView(h.C3);
+            row.AddView(h.C4);
+            row.AddView(h.C5);
+            row.Tag = h;
+        }
+
+        var item = _items[position];
+        row.SetBackgroundColor(position % 2 == 0 ? _theme.RowEven : _theme.RowOdd);
+
+        if (_reportType == "single")
+        {
+            h.C1.SetTextColor(_theme.Text);
+            h.C1.Text = ArabicUtils.FormatDisplay($"{item.Month}/{item.Year}", _arabicDigits);
+            string curR = item.CurrentReading.HasValue ? ArabicUtils.FormatNum(item.CurrentReading.Value, _arabicDigits) : "—";
+            h.C2.SetTextColor(_theme.Muted);
+            h.C2.Text = ArabicUtils.FormatDisplay($"ق: {ArabicUtils.FormatNum(item.PrevReading, _arabicDigits)} → {curR} (+{ArabicUtils.FormatNum(item.Usage, _arabicDigits)})", _arabicDigits);
+            h.C3.SetTextColor(_theme.Text);
+            h.C3.Text = ArabicUtils.FormatNum(item.Bill, _arabicDigits);
+            h.C4.SetTextColor(_theme.Success);
+            h.C4.Text = ArabicUtils.FormatNum(item.Paid, _arabicDigits);
+            h.C5.SetTextColor(item.Remaining > 0 ? _theme.Danger : _theme.Success);
+            h.C5.Text = ArabicUtils.FormatNum(item.Remaining, _arabicDigits);
+        }
+        else if (_reportType == "settlements")
+        {
+            h.C1.SetTextColor(_theme.Muted);
+            h.C1.Text = ArabicUtils.FormatNum(item.SubscriberId, _arabicDigits);
+            h.C2.SetTextColor(_theme.Text);
+            h.C2.Text = item.Name;
+            h.C3.SetTextColor(_theme.Muted);
+            h.C3.Text = item.Village;
+            h.C4.SetTextColor(item.KindLabel == "مفصول" ? _theme.Danger : _theme.Warning);
+            h.C4.Text = item.KindLabel;
+            h.C5.SetTextColor(_theme.Text);
+            h.C5.Text = ArabicUtils.FormatNum(item.Bill, _arabicDigits, true);
+        }
+        else
+        {
+            h.C1.SetTextColor(_theme.Muted);
+            h.C1.Text = ArabicUtils.FormatNum(item.SubscriberId, _arabicDigits);
+            h.C2.SetTextColor(_theme.Text);
+            h.C2.Text = item.Name + (item.Usage > 0 ? $" ({ArabicUtils.FormatNum(item.Usage, _arabicDigits)})" : "");
+            h.C3.SetTextColor(_theme.Text);
+            h.C3.Text = ArabicUtils.FormatNum(item.Bill, _arabicDigits);
+            h.C4.SetTextColor(_theme.Success);
+            h.C4.Text = ArabicUtils.FormatNum(item.Paid, _arabicDigits);
+            h.C5.SetTextColor(item.Remaining > 0 ? _theme.Danger : _theme.Success);
+            h.C5.Text = ArabicUtils.FormatNum(item.Remaining, _arabicDigits);
+        }
+
+        return row;
+    }
+
+    private TextView MakeCell(float weight, GravityFlags gravity, bool bold)
+    {
+        var tv = new TextView(_ctx)
+        {
+            Gravity = gravity,
+            LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
+        };
+        tv.SetTextSize(ComplexUnitType.Sp, 11.8f);
+        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        int pad = UiKit.Dp(_ctx, 2);
+        tv.SetPadding(pad, 0, pad, 0);
+        return tv;
+    }
+}
+
+public sealed class SettlementAdapter : BaseAdapter
+{
+    private readonly Context _ctx;
+    private AppTheme _theme;
+    private bool _arabicDigits;
+    private List<SettlementEntry> _items = new();
+
+    public SettlementAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    {
+        _ctx = ctx;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+    }
+
+    public void UpdateData(List<SettlementEntry> items, AppTheme theme, bool arabicDigits)
+    {
+        _items = items;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+        NotifyDataSetChanged();
+    }
+
+    public SettlementEntry GetRow(int position) => _items[position];
+    public override int Count => _items.Count;
+    public override Java.Lang.Object GetItem(int position) => position;
+    public override long GetItemId(int position) => _items[position].SubscriberId;
+
+    private sealed class Holder : Java.Lang.Object
+    {
+        public TextView IdTv = null!;
+        public TextView NameTv = null!;
+        public TextView KindTv = null!;
+        public TextView AmtTv = null!;
+    }
+
+    public override View GetView(int position, View? convertView, ViewGroup? parent)
+    {
+        Holder h;
+        LinearLayout row;
+        if (convertView is LinearLayout existing && existing.Tag is Holder eh)
+        {
+            row = existing;
+            h = eh;
+        }
+        else
+        {
+            row = UiKit.HBox(_ctx);
+            int pv = UiKit.Dp(_ctx, 10);
+            int ph = UiKit.Dp(_ctx, 6);
+            row.SetPadding(ph, pv, ph, pv);
+            row.SetGravity(GravityFlags.CenterVertical);
+
+            h = new Holder
+            {
+                IdTv = MakeCell(0.9f, GravityFlags.Center, false),
+                NameTv = MakeCell(2.8f, GravityFlags.Right | GravityFlags.CenterVertical, false),
+                KindTv = MakeCell(1.2f, GravityFlags.Center, true),
+                AmtTv = MakeCell(1.4f, GravityFlags.Center, true)
+            };
+            row.AddView(h.IdTv);
+            row.AddView(h.NameTv);
+            row.AddView(h.KindTv);
+            row.AddView(h.AmtTv);
+            row.Tag = h;
+        }
+
+        var item = _items[position];
+        row.SetBackgroundColor(position % 2 == 0 ? _theme.RowEven : _theme.RowOdd);
+
+        h.IdTv.SetTextColor(_theme.Muted);
+        h.IdTv.Text = ArabicUtils.FormatNum(item.SubscriberId, _arabicDigits);
+
+        string nm = item.Name + (string.IsNullOrEmpty(item.Village) ? "" : $"\n{item.Village}");
+        h.NameTv.SetTextColor(_theme.Text);
+        h.NameTv.Text = nm;
+
+        h.KindTv.SetTextColor(item.Kind == "مفصول" ? _theme.Danger : _theme.Warning);
+        h.KindTv.Text = item.Kind;
+
+        h.AmtTv.SetTextColor(_theme.Text);
+        h.AmtTv.Text = ArabicUtils.FormatNum(item.Amount, _arabicDigits, true);
+
+        return row;
+    }
+
+    private TextView MakeCell(float weight, GravityFlags gravity, bool bold)
+    {
+        var tv = new TextView(_ctx)
+        {
+            Gravity = gravity,
+            LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, weight)
+        };
+        tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
+        if (bold) tv.SetTypeface(Typeface.Create(Typeface.Default ?? Typeface.SansSerif, TypefaceStyle.Bold));
+        int pad = UiKit.Dp(_ctx, 2);
+        tv.SetPadding(pad, 0, pad, 0);
+        return tv;
+    }
+}
