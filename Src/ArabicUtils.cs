@@ -65,6 +65,43 @@ public static class ArabicUtils
         return "";
     }
 
+    public static string ExtractTimePart(string? rawDate)
+    {
+        string ascii = ToAsciiDigits(rawDate).Trim();
+        if (ascii.Length >= 16 && ascii[10] == ' ')
+            return ascii.Substring(11, 5);
+        return ascii;
+    }
+
+    public static ConsumptionAnalysis AnalyzeConsumption(List<int>? historicalUsages, int candidateUsage, int fallbackLimit)
+    {
+        int safeFallback = fallbackLimit > 0 ? fallbackLimit : 60;
+        if (historicalUsages == null || historicalUsages.Count == 0)
+        {
+            return new ConsumptionAnalysis
+            {
+                HasHistory = false,
+                AverageUsage = 0,
+                MaxPrevUsage = 0,
+                AlertThreshold = safeFallback,
+                IsUnusual = candidateUsage >= safeFallback
+            };
+        }
+
+        double avg = Math.Round(historicalUsages.Average(), 1);
+        int maxPrev = historicalUsages.Max();
+        // Calibrated threshold: 25% above historical max, and at least +5 units above maxPrev
+        int threshold = Math.Max((int)Math.Ceiling(maxPrev * 1.25), maxPrev + 5);
+        return new ConsumptionAnalysis
+        {
+            HasHistory = true,
+            AverageUsage = avg,
+            MaxPrevUsage = maxPrev,
+            AlertThreshold = threshold,
+            IsUnusual = candidateUsage >= threshold
+        };
+    }
+
     public static string NormalizePhoneLast9(string? phone)
     {
         if (string.IsNullOrWhiteSpace(phone)) return "";
@@ -236,29 +273,41 @@ public static class ArabicUtils
         "بن", "ابن", "الشيخ", "الحاج", "الاستاذ", "الدكتور", "المهندس", "الاخ", "عم", "خالي", "عمي", "محل", "بقالة", "مشروع", "مياه"
     };
 
-    public static double NameSimilarityScore(string a, string b)
+    public static string[] TokenizeNameForMatch(string name)
     {
-        string na = NormalizeArabicName(a);
-        string nb = NormalizeArabicName(b);
-        if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return 0;
-        if (na == nb) return 1.0;
+        string n = NormalizeArabicName(name);
+        if (string.IsNullOrEmpty(n)) return Array.Empty<string>();
+        var raw = n.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var list = new List<string>(raw.Length);
+        foreach (var w in raw)
+        {
+            if (w.Length >= 2 && !StopWords.Contains(w))
+                list.Add(StripAlPrefix(w));
+        }
+        return list.ToArray();
+    }
 
-        var ta = na.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                   .Where(w => w.Length >= 2 && !StopWords.Contains(w))
-                   .Select(StripAlPrefix)
-                   .ToArray();
-        var tb = nb.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                   .Where(w => w.Length >= 2 && !StopWords.Contains(w))
-                   .Select(StripAlPrefix)
-                   .ToArray();
+    // Ultra-fast pre-tokenized similarity (eliminates ANR!)
+    public static double NameSimilarityFromTokens(string[] ta, string[] tb)
+    {
         if (ta.Length == 0 || tb.Length == 0) return 0;
 
         int matches = 0;
-        bool firstMatches = ta[0] == tb[0] || (ta[0].Length >= 4 && tb[0].Length >= 4 && (ta[0].Contains(tb[0]) || tb[0].Contains(ta[0])));
-        foreach (var w in ta)
+        bool firstMatches = ta[0] == tb[0] ||
+            (ta[0].Length >= 4 && tb[0].Length >= 4 && (ta[0].Contains(tb[0], StringComparison.Ordinal) || tb[0].Contains(ta[0], StringComparison.Ordinal)));
+
+        for (int i = 0; i < ta.Length; i++)
         {
-            if (tb.Any(x => x == w || (x.Length >= 4 && w.Length >= 4 && (x.Contains(w) || w.Contains(x)))))
-                matches++;
+            string w = ta[i];
+            for (int j = 0; j < tb.Length; j++)
+            {
+                string x = tb[j];
+                if (x == w || (x.Length >= 4 && w.Length >= 4 && (x.Contains(w, StringComparison.Ordinal) || w.Contains(x, StringComparison.Ordinal))))
+                {
+                    matches++;
+                    break;
+                }
+            }
         }
 
         if (matches < 2)

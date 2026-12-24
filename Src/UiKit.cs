@@ -4,8 +4,10 @@ using Android.App;
 using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
+using Android.Text;
 using Android.Util;
 using Android.Views;
+using Android.Views.InputMethods;
 using Android.Widget;
 
 namespace FatoratyApp;
@@ -28,6 +30,7 @@ public sealed class AppTheme
     public Color RowEven { get; }
     public Color RowOdd { get; }
     public Color RowStopped { get; }
+    public Color RowAnomaly { get; }
     public Color NavBg { get; }
 
     public AppTheme(bool dark)
@@ -50,6 +53,7 @@ public sealed class AppTheme
             RowEven = Color.ParseColor("#1B2A4A");
             RowOdd = Color.ParseColor("#16223C");
             RowStopped = Color.ParseColor("#3B1D24");
+            RowAnomaly = Color.ParseColor("#3D2E14");
             NavBg = Color.ParseColor("#131C31");
         }
         else
@@ -69,6 +73,7 @@ public sealed class AppTheme
             RowEven = Color.ParseColor("#FFFFFF");
             RowOdd = Color.ParseColor("#F8FAFC");
             RowStopped = Color.ParseColor("#FEE2E2");
+            RowAnomaly = Color.ParseColor("#FEF3C7");
             NavBg = Color.ParseColor("#FFFFFF");
         }
     }
@@ -80,6 +85,36 @@ public static class UiKit
     {
         float density = ctx.Resources?.DisplayMetrics?.Density ?? 2f;
         return (int)(dp * density + 0.5f);
+    }
+
+    public static void HideKeyboard(Activity activity)
+    {
+        try
+        {
+            var imm = activity.GetSystemService(Context.InputMethodService) as InputMethodManager;
+            var token = activity.CurrentFocus?.WindowToken ?? activity.Window?.DecorView?.WindowToken;
+            if (imm != null && token != null)
+                imm.HideSoftInputFromWindow(token, 0);
+        }
+        catch { }
+    }
+
+    public static void ShowKeyboardFor(Context ctx, EditText editText)
+    {
+        try
+        {
+            editText.RequestFocus();
+            editText.PostDelayed(() =>
+            {
+                try
+                {
+                    var imm = ctx.GetSystemService(Context.InputMethodService) as InputMethodManager;
+                    imm?.ShowSoftInput(editText, ShowFlags.Implicit);
+                }
+                catch { }
+            }, 120);
+        }
+        catch { }
     }
 
     public static AlertDialog.Builder DialogBuilder(Context ctx, AppTheme t)
@@ -167,7 +202,7 @@ public static class UiKit
         return tv;
     }
 
-    public static EditText Input(Context ctx, AppTheme t, string hint, Android.Text.InputTypes inputType = Android.Text.InputTypes.ClassText)
+    public static EditText Input(Context ctx, AppTheme t, string hint, InputTypes inputType = InputTypes.ClassText)
     {
         var et = new EditText(ctx)
         {
@@ -180,7 +215,7 @@ public static class UiKit
         et.SetHintTextColor(t.Muted);
         et.SetTextSize(ComplexUnitType.Sp, 13.5f);
         et.Background = RoundedBg(ctx, t.CardAlt, 10, t.Border, 1);
-        int ph = Dp(ctx, 10), pv = Dp(ctx, 8);
+        int ph = Dp(ctx, 10), pv = Dp(ctx, 9);
         et.SetPadding(ph, pv, ph, pv);
         return et;
     }
@@ -189,20 +224,30 @@ public static class UiKit
     {
         var btn = new Button(ctx)
         {
-            Text = text,
+            Text = text
         };
+        btn.SetAllCaps(false);
         btn.SetTextColor(fg);
         btn.SetTextSize(ComplexUnitType.Sp, sp);
         btn.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         btn.Background = RoundedBg(ctx, bg, radiusDp);
-        int ph = Dp(ctx, 12), pv = Dp(ctx, 7);
+        int ph = Dp(ctx, 11), pv = Dp(ctx, 8);
         btn.SetPadding(ph, pv, ph, pv);
-        btn.SetMinHeight(Dp(ctx, 36));
-        btn.SetMinimumHeight(Dp(ctx, 36));
+        btn.SetMinHeight(Dp(ctx, 38));
+        btn.SetMinimumHeight(Dp(ctx, 38));
         return btn;
     }
 
-    public static TextView Chip(Context ctx, AppTheme t, string text, bool active)
+    public static TextView Badge(Context ctx, string text, Color bg, Color fg, Color? border = null)
+    {
+        var tv = Label(ctx, text, fg, 10.5f, true, GravityFlags.Center);
+        tv.Background = RoundedBg(ctx, bg, 10, border, 1);
+        int ph = Dp(ctx, 7), pv = Dp(ctx, 3);
+        tv.SetPadding(ph, pv, ph, pv);
+        return tv;
+    }
+
+    public static TextView Chip(Context ctx, AppTheme t, string text, bool active, Color? customActiveBg = null)
     {
         var tv = new TextView(ctx)
         {
@@ -211,8 +256,9 @@ public static class UiKit
         };
         tv.SetTextSize(ComplexUnitType.Sp, 12f);
         tv.SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+        Color activeBg = customActiveBg ?? t.Primary;
         tv.SetTextColor(active ? Color.White : t.Text);
-        tv.Background = RoundedBg(ctx, active ? t.Primary : t.CardAlt, 18, active ? t.Primary : t.Border, 1);
+        tv.Background = RoundedBg(ctx, active ? activeBg : t.CardAlt, 18, active ? activeBg : t.Border, 1);
         int ph = Dp(ctx, 12), pv = Dp(ctx, 6);
         tv.SetPadding(ph, pv, ph, pv);
         var lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
@@ -227,6 +273,7 @@ public static class UiKit
         sp.Background = RoundedBg(ctx, t.CardAlt, 10, t.Border, 1);
         int ph = Dp(ctx, 8), pv = Dp(ctx, 4);
         sp.SetPadding(ph, pv, ph, pv);
+        sp.SetMinimumHeight(Dp(ctx, 40));
         sp.Adapter = new ThemedSpinnerAdapter(ctx, t, items);
         return sp;
     }
@@ -296,10 +343,12 @@ public static class UiKit
             var tv = convertView as TextView ?? new TextView(_ctx);
             tv.Text = _items[position];
             tv.SetTextColor(_theme.Text);
-            tv.SetTextSize(ComplexUnitType.Sp, 12.5f);
+            tv.SetTextSize(ComplexUnitType.Sp, 12f);
+            tv.SetSingleLine(true);
+            tv.Ellipsize = TextUtils.TruncateAt.End;
             tv.Gravity = GravityFlags.Right | GravityFlags.CenterVertical;
-            int p = Dp(_ctx, 6);
-            tv.SetPadding(p, p, p, p);
+            int ph = Dp(_ctx, 6), pv = Dp(_ctx, 8);
+            tv.SetPadding(ph, pv, ph, pv);
             return tv;
         }
 

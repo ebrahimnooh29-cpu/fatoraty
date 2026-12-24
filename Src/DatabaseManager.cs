@@ -136,8 +136,11 @@ public sealed class DatabaseManager
                 local_note TEXT DEFAULT '',
                 linked_contact_name TEXT DEFAULT '',
                 linked_contact_phone TEXT DEFAULT '',
-                match_type TEXT DEFAULT 'unlinked'
+                match_type TEXT DEFAULT 'unlinked',
+                match_score INTEGER NOT NULL DEFAULT 0
             )");
+            try { db.ExecSQL("ALTER TABLE subscriber_extras ADD COLUMN match_score INTEGER NOT NULL DEFAULT 0"); } catch { }
+
             db.ExecSQL(@"CREATE TABLE IF NOT EXISTS settlement_entries (
                 idsl INTEGER PRIMARY KEY,
                 sub_name TEXT DEFAULT '',
@@ -254,13 +257,39 @@ public sealed class DatabaseManager
         }
     }
 
-    private static Dictionary<int, (int Order, string Note, string CName, string CPhone, string MatchType)> LoadExtrasMap(SQLiteDatabase extraDb)
+    private static Dictionary<int, (int Order, string Note, string CName, string CPhone, string MatchType, int Score)> LoadExtrasMap(SQLiteDatabase extraDb)
     {
-        var map = new Dictionary<int, (int, string, string, string, string)>();
-        using var c = extraDb.RawQuery("SELECT idsl, custom_order, local_note, linked_contact_name, linked_contact_phone, match_type FROM subscriber_extras", null);
+        var map = new Dictionary<int, (int, string, string, string, string, int)>();
+        using var c = extraDb.RawQuery("SELECT idsl, custom_order, local_note, linked_contact_name, linked_contact_phone, match_type, match_score FROM subscriber_extras", null);
         while (c.MoveToNext())
         {
-            map[c.GetInt(0)] = (SafeInt(c, 1), SafeStr(c, 2), SafeStr(c, 3), SafeStr(c, 4), SafeStr(c, 5));
+            map[c.GetInt(0)] = (SafeInt(c, 1), SafeStr(c, 2), SafeStr(c, 3), SafeStr(c, 4), SafeStr(c, 5), SafeInt(c, 6));
+        }
+        return map;
+    }
+
+    private static Dictionary<int, List<int>> LoadHistoricalUsagesMap(SQLiteDatabase extraDb)
+    {
+        var map = new Dictionary<int, List<int>>();
+        var seen = new HashSet<(int SubId, int CycleKey)>();
+        using var c = extraDb.RawQuery(
+            "SELECT idsl, yearsl, mon_namesl, now_vsl, nullv FROM archive_reading WHERE nullv IS NOT NULL ORDER BY archive_id DESC",
+            null);
+        while (c.MoveToNext())
+        {
+            int sid = SafeInt(c, 0);
+            int ck = CycleKey(SafeInt(c, 1).ToString(), SafeStr(c, 2));
+            if (ck > 0 && !seen.Add((sid, ck))) continue;
+            int prev = SafeInt(c, 3);
+            int cur = SafeInt(c, 4);
+            if (cur < prev) continue;
+            int usage = cur - prev;
+            if (!map.TryGetValue(sid, out var list))
+            {
+                list = new List<int>();
+                map[sid] = list;
+            }
+            if (list.Count < 12) list.Add(usage);
         }
         return map;
     }
@@ -277,6 +306,7 @@ public sealed class DatabaseManager
 
             using var extraDb = OpenDb(ExtraDbPath);
             var extras = LoadExtrasMap(extraDb);
+            var histUsagesMap = LoadHistoricalUsagesMap(extraDb);
 
             using var mainDb = OpenDb(MainDbPath);
             int fallbackOrder = 1;
@@ -305,6 +335,8 @@ public sealed class DatabaseManager
                     int order = ex.Order > 0 ? ex.Order : rFallback;
                     rFallback++;
 
+                    histUsagesMap.TryGetValue(id, out var hList);
+
                     var row = new ReadingRow
                     {
                         Id = id,
@@ -319,6 +351,7 @@ public sealed class DatabaseManager
                         State = state,
                         CustomOrder = order,
                         Note = ex.Note ?? "",
+                        HistoricalUsages = hList ?? new List<int>(),
                         NormName = ArabicUtils.NormalizeArabicName(name),
                         IdStr = id.ToString()
                     };
@@ -378,6 +411,7 @@ public sealed class DatabaseManager
                         MatchType = (!string.IsNullOrEmpty(ex.MatchType) && ex.MatchType != "unlinked")
                             ? ex.MatchType
                             : (ArabicUtils.IsValidPhone(dbPhone) ? "db_only" : "unlinked"),
+                        MatchScore = ex.Score,
                         PrevReading = rm.Prev,
                         CurrentReading = rm.Cur,
                         NormName = ArabicUtils.NormalizeArabicName(name),
@@ -403,15 +437,24 @@ public sealed class DatabaseManager
             }
 
             string todayIso = DateTime.Now.ToString("yyyy-MM-dd");
-            using (var c = mainDb.RawQuery("SELECT nullv, date FROM customers_collecting_bydate", null))
+            using (var c = mainDb.RawQuery("SELECT idsl, namesl, nullv, date FROM customers_collecting_bydate ORDER BY id0 DESC", null))
             {
                 while (c.MoveToNext())
                 {
-                    string dIso = ArabicUtils.ExtractIsoDate(SafeStr(c, 1));
-                    if (dIso == todayIso && int.TryParse(ArabicUtils.ToAsciiDigits(SafeStr(c, 0)), out int amt))
+                    string rawDt = SafeStr(c, 3);
+                    string dIso = ArabicUtils.ExtractIsoDate(rawDt);
+                    if (dIso == todayIso && int.TryParse(ArabicUtils.ToAsciiDigits(SafeStr(c, 2)), out int amt))
                     {
+                        int.TryParse(ArabicUtils.ToAsciiDigits(SafeStr(c, 0)), out int sid);
                         payload.TodayCollectedSum += amt;
                         payload.TodayReceiptCount++;
+                        payload.TodayReceipts.Add(new TodayReceiptItem
+                        {
+                            SubscriberId = sid,
+                            Name = SafeStr(c, 1).Trim(),
+                            Amount = amt,
+                            TimeText = ArabicUtils.ExtractTimePart(rawDt)
+                        });
                     }
                 }
             }
@@ -530,7 +573,7 @@ public sealed class DatabaseManager
     private List<BackupEntry> LoadBackupsInternal(SQLiteDatabase extraDb)
     {
         var list = new List<BackupEntry>();
-        using var c = extraDb.RawQuery("SELECT file_name, reason, created_at, size_bytes FROM backups_log ORDER BY id DESC LIMIT 20", null);
+        using var c = extraDb.RawQuery("SELECT file_name, reason, created_at, size_bytes FROM backups_log ORDER BY id DESC LIMIT 30", null);
         while (c.MoveToNext())
         {
             string fn = SafeStr(c, 0);
@@ -541,10 +584,116 @@ public sealed class DatabaseManager
                 Reason = SafeStr(c, 1),
                 CreatedAt = SafeStr(c, 2),
                 SizeBytes = c.IsNull(3) ? 0 : c.GetLong(3),
-                IsExternalDownload = false
+                IsExternalDownload = false,
+                IsLocalExtra = fn.StartsWith("local_extra", StringComparison.OrdinalIgnoreCase)
             });
         }
         return list;
+    }
+
+    public string InspectBackupFile(string dbPath, bool isLocalExtra, bool arabicDigits)
+    {
+        try
+        {
+            if (!File.Exists(dbPath)) return "الملف غير متاح للمعاينة";
+            using var db = SQLiteDatabase.OpenDatabase(dbPath, null, DatabaseOpenFlags.OpenReadonly);
+            if (isLocalExtra)
+            {
+                int archCount = 0, noteCount = 0, linkedCount = 0;
+                try
+                {
+                    using var c1 = db.RawQuery("SELECT COUNT(*) FROM archive_months", null);
+                    if (c1.MoveToFirst()) archCount = c1.GetInt(0);
+                }
+                catch { }
+                try
+                {
+                    using var c2 = db.RawQuery("SELECT COUNT(*) FROM subscriber_extras WHERE local_note <> ''", null);
+                    if (c2.MoveToFirst()) noteCount = c2.GetInt(0);
+                }
+                catch { }
+                try
+                {
+                    using var c3 = db.RawQuery("SELECT COUNT(*) FROM subscriber_extras WHERE linked_contact_phone <> ''", null);
+                    if (c3.MoveToFirst()) linkedCount = c3.GetInt(0);
+                }
+                catch { }
+                return ArabicUtils.FormatDisplay(
+                    $"أرشيف: {ArabicUtils.FormatNum(archCount, arabicDigits)} شهر | هواتف: {ArabicUtils.FormatNum(linkedCount, arabicDigits)} | ملاحظات: {ArabicUtils.FormatNum(noteCount, arabicDigits)}",
+                    arabicDigits);
+            }
+            else
+            {
+                int count = 0, year = 0;
+                string month = "";
+                long collected = 0;
+                using var c = db.RawQuery("SELECT yearsl, mon_namesl, COUNT(*), COALESCE(SUM(nullv), 0) FROM customers_collecting", null);
+                if (c.MoveToFirst())
+                {
+                    year = SafeInt(c, 0);
+                    month = SafeStr(c, 1);
+                    count = SafeInt(c, 2);
+                    collected = c.IsNull(3) ? 0 : c.GetLong(3);
+                }
+                return ArabicUtils.FormatDisplay(
+                    $"دورة {month}/{year} | {ArabicUtils.FormatNum(count, arabicDigits)} مشترك | المحصل: {ArabicUtils.FormatNum(collected, arabicDigits, true)} ريال",
+                    arabicDigits);
+            }
+        }
+        catch
+        {
+            return "تعذرت المعاينة";
+        }
+    }
+
+    public (bool Ok, string Message) DeleteInternalBackup(string fileName)
+    {
+        lock (_lock)
+        {
+            string safe = System.IO.Path.GetFileName(fileName);
+            string full = System.IO.Path.Combine(BackupsDir, safe);
+            try { if (File.Exists(full)) File.Delete(full); } catch { }
+            using var extraDb = OpenDb(ExtraDbPath);
+            extraDb.BeginTransaction();
+            try
+            {
+                extraDb.Delete("backups_log", "file_name = ?", new[] { safe });
+                extraDb.SetTransactionSuccessful();
+            }
+            finally { extraDb.EndTransaction(); }
+            return (true, "تم حذف النسخة الاحتياطية الداخلية");
+        }
+    }
+
+    public (bool Ok, string Message) RestoreExtraDatabaseFromFile(string tempFilePath)
+    {
+        lock (_lock)
+        {
+            try
+            {
+                using var testDb = SQLiteDatabase.OpenDatabase(tempFilePath, null, DatabaseOpenFlags.OpenReadonly);
+                var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using var c = testDb.RawQuery("SELECT name FROM sqlite_master WHERE type='table'", null);
+                while (c.MoveToNext()) tables.Add(SafeStr(c, 0));
+
+                if (!tables.Contains("app_settings") && !tables.Contains("subscriber_extras"))
+                    return (false, "الملف المختار ليس نسخة صالحة لـ local_extra.db");
+            }
+            catch (Exception ex)
+            {
+                return (false, "ملف غير صالح: " + ex.Message);
+            }
+
+            foreach (string ext in new[] { "-wal", "-shm", "-journal" })
+            {
+                string p = ExtraDbPath + ext;
+                if (File.Exists(p)) try { File.Delete(p); } catch { }
+            }
+
+            File.Copy(tempFilePath, ExtraDbPath, true);
+            EnsureExtraSchema();
+            return (true, "تم استرجاع البيانات المحلية (الهواتف والملاحظات والأرشيف والمفصولين) بنجاح");
+        }
     }
 
     public (bool Ok, string Message) RecordPayment(PayRequest req)
@@ -744,10 +893,22 @@ public sealed class DatabaseManager
         }
     }
 
+    private static void WritePhoneToMainDbInternal(SQLiteDatabase mainDb, int subscriberId, string phone)
+    {
+        using var cv = new ContentValues();
+        cv.Put("phnsl", phone);
+        string[] arg = { subscriberId.ToString() };
+        mainDb.Update("customers_collecting", cv, "idsl = ?", arg);
+        mainDb.Update("customers_reading", cv, "idsl = ?", arg);
+    }
+
     public (bool Ok, string Message) UpdateSubscriberPhone(UpdatePhoneRequest req)
     {
         lock (_lock)
         {
+            string cleanPhone = ArabicUtils.NormalizePhoneLast9(req.Phone);
+            string phoneToSave = string.IsNullOrEmpty(cleanPhone) ? (req.Phone ?? "").Trim() : cleanPhone;
+
             using var extraDb = OpenDb(ExtraDbPath);
             extraDb.BeginTransaction();
             try
@@ -755,8 +916,9 @@ public sealed class DatabaseManager
                 using var chk = extraDb.RawQuery("SELECT 1 FROM subscriber_extras WHERE idsl = ?", new[] { req.Id.ToString() });
                 using var cv = new ContentValues();
                 cv.Put("linked_contact_name", req.ContactName ?? "");
-                cv.Put("linked_contact_phone", req.Phone ?? "");
+                cv.Put("linked_contact_phone", phoneToSave);
                 cv.Put("match_type", string.IsNullOrEmpty(req.MatchType) ? "manual" : req.MatchType);
+                cv.Put("match_score", 100);
 
                 if (chk.MoveToFirst())
                     extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { req.Id.ToString() });
@@ -771,24 +933,209 @@ public sealed class DatabaseManager
             }
             finally { extraDb.EndTransaction(); }
 
-            return (true, "تم حفظ ربط الهاتف محلياً في local_extra.db دون تعديل قاعدة المسؤول");
+            if (req.SaveToMainDb && !string.IsNullOrEmpty(phoneToSave))
+            {
+                using var mainDb = OpenDb(MainDbPath);
+                mainDb.BeginTransaction();
+                try
+                {
+                    WritePhoneToMainDbInternal(mainDb, req.Id, phoneToSave);
+                    mainDb.SetTransactionSuccessful();
+                }
+                finally { mainDb.EndTransaction(); }
+                return (true, "تم حفظ الرقم محلياً وداخل قاعدة المسؤول (fatoraty.db)");
+            }
+
+            return (true, "تم حفظ ربط الهاتف محلياً في local_extra.db فقط");
         }
     }
 
+    public (bool Ok, string Message) UnlinkSubscriberPhone(int subscriberId, bool alsoClearMainDb = false)
+    {
+        lock (_lock)
+        {
+            using var extraDb = OpenDb(ExtraDbPath);
+            extraDb.BeginTransaction();
+            try
+            {
+                using var cv = new ContentValues();
+                cv.Put("linked_contact_name", "");
+                cv.Put("linked_contact_phone", "");
+                cv.Put("match_type", "unlinked");
+                cv.Put("match_score", 0);
+                extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { subscriberId.ToString() });
+                extraDb.SetTransactionSuccessful();
+            }
+            finally { extraDb.EndTransaction(); }
+
+            if (alsoClearMainDb)
+            {
+                using var mainDb = OpenDb(MainDbPath);
+                mainDb.BeginTransaction();
+                try
+                {
+                    WritePhoneToMainDbInternal(mainDb, subscriberId, "");
+                    mainDb.SetTransactionSuccessful();
+                }
+                finally { mainDb.EndTransaction(); }
+                return (true, "تم فك الربط وإزالة الرقم من قاعدة المسؤول");
+            }
+            return (true, "تم فك الربط محلياً");
+        }
+    }
+
+    public (bool Ok, string Message) AcceptSingleContactSuggestion(int subscriberId, bool saveToMainDb)
+    {
+        lock (_lock)
+        {
+            string phone = "";
+            using var extraDb = OpenDb(ExtraDbPath);
+            using (var c = extraDb.RawQuery("SELECT linked_contact_phone FROM subscriber_extras WHERE idsl = ?", new[] { subscriberId.ToString() }))
+            {
+                if (c.MoveToFirst()) phone = SafeStr(c, 0).Trim();
+            }
+            if (string.IsNullOrEmpty(phone)) return (false, "لا يوجد رقم مقترح لهذا المشترك");
+
+            extraDb.BeginTransaction();
+            try
+            {
+                using var cv = new ContentValues();
+                cv.Put("match_type", "manual");
+                extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { subscriberId.ToString() });
+                extraDb.SetTransactionSuccessful();
+            }
+            finally { extraDb.EndTransaction(); }
+
+            if (saveToMainDb)
+            {
+                using var mainDb = OpenDb(MainDbPath);
+                mainDb.BeginTransaction();
+                try
+                {
+                    WritePhoneToMainDbInternal(mainDb, subscriberId, phone);
+                    mainDb.SetTransactionSuccessful();
+                }
+                finally { mainDb.EndTransaction(); }
+                return (true, "تم الاعتماد وحفظ الرقم في قاعدة المسؤول (fatoraty.db)");
+            }
+            return (true, "تم الاعتماد محلياً في local_extra.db");
+        }
+    }
+
+    public (bool Ok, string Message) AcceptAllContactSuggestions(bool saveToMainDb)
+    {
+        lock (_lock)
+        {
+            var approved = new List<(int Id, string Phone)>();
+            using var extraDb = OpenDb(ExtraDbPath);
+            using (var c = extraDb.RawQuery("SELECT idsl, linked_contact_phone FROM subscriber_extras WHERE match_type = 'suggested_name' AND linked_contact_phone <> ''", null))
+            {
+                while (c.MoveToNext())
+                {
+                    string ph = SafeStr(c, 1).Trim();
+                    if (!string.IsNullOrEmpty(ph))
+                        approved.Add((SafeInt(c, 0), ph));
+                }
+            }
+
+            if (approved.Count == 0) return (false, "لا توجد اقتراحات بانتظار الاعتماد");
+
+            extraDb.BeginTransaction();
+            try
+            {
+                using var cv = new ContentValues();
+                cv.Put("match_type", "manual");
+                extraDb.Update("subscriber_extras", cv, "match_type = 'suggested_name' AND linked_contact_phone <> ''", null);
+                extraDb.SetTransactionSuccessful();
+            }
+            finally { extraDb.EndTransaction(); }
+
+            if (saveToMainDb)
+            {
+                using var mainDb = OpenDb(MainDbPath);
+                mainDb.BeginTransaction();
+                try
+                {
+                    foreach (var item in approved)
+                        WritePhoneToMainDbInternal(mainDb, item.Id, item.Phone);
+                    mainDb.SetTransactionSuccessful();
+                }
+                finally { mainDb.EndTransaction(); }
+                return (true, $"تم اعتماد {approved.Count} اقتراح وحفظها في قاعدة المسؤول (fatoraty.db)");
+            }
+
+            return (true, $"تم اعتماد {approved.Count} اقتراح محلياً في local_extra.db");
+        }
+    }
+
+    public (bool Ok, string Message) SyncAllLinkedPhonesToMainDb()
+    {
+        lock (_lock)
+        {
+            var toSync = new List<(int Id, string Phone)>();
+            using var extraDb = OpenDb(ExtraDbPath);
+            using (var c = extraDb.RawQuery(
+                "SELECT idsl, linked_contact_phone FROM subscriber_extras WHERE match_type IN ('manual', 'exact_phone') AND linked_contact_phone <> ''",
+                null))
+            {
+                while (c.MoveToNext())
+                {
+                    string ph = SafeStr(c, 1).Trim();
+                    if (ArabicUtils.IsValidPhone(ph))
+                        toSync.Add((SafeInt(c, 0), ph));
+                }
+            }
+
+            if (toSync.Count == 0)
+                return (false, "لا توجد أرقام معتمدة جاهزة للحفظ في قاعدة المسؤول");
+
+            using var mainDb = OpenDb(MainDbPath);
+            mainDb.BeginTransaction();
+            try
+            {
+                foreach (var item in toSync)
+                    WritePhoneToMainDbInternal(mainDb, item.Id, item.Phone);
+                mainDb.SetTransactionSuccessful();
+            }
+            finally { mainDb.EndTransaction(); }
+
+            return (true, $"تم حفظ {toSync.Count} رقم هاتف في قاعدة المسؤول (fatoraty.db) بنجاح");
+        }
+    }
+
+    // Ultra-fast indexed contact matching (eliminates ANR completely)
     public ContactMatchResult ApplyContactLinks(List<(string Name, string Phone)> phoneContacts)
     {
         lock (_lock)
         {
             var stats = new ContactMatchResult { TotalPhoneContacts = phoneContacts.Count };
             var byLast9 = new Dictionary<string, (string Name, string Phone)>();
-            var uniqueContacts = new List<(string Name, string Phone, string NormName)>();
+            var uniqueContacts = new List<(string Name, string Phone, string[] Tokens)>();
+            var seenPhone = new HashSet<string>();
+
+            var tokenIndex = new Dictionary<string, List<int>>(StringComparer.Ordinal);
 
             foreach (var c in phoneContacts)
             {
                 string last9 = ArabicUtils.NormalizePhoneLast9(c.Phone);
                 if (string.IsNullOrEmpty(last9)) continue;
                 if (!byLast9.ContainsKey(last9)) byLast9[last9] = (c.Name, last9);
-                uniqueContacts.Add((c.Name, last9, ArabicUtils.NormalizeArabicName(c.Name)));
+                if (!seenPhone.Add(last9 + "|" + c.Name)) continue;
+
+                var tokens = ArabicUtils.TokenizeNameForMatch(c.Name);
+                int cIdx = uniqueContacts.Count;
+                uniqueContacts.Add((c.Name, last9, tokens));
+
+                foreach (var t in tokens)
+                {
+                    string key = t.Length >= 3 ? t.Substring(0, 3) : t;
+                    if (!tokenIndex.TryGetValue(key, out var bucket))
+                    {
+                        bucket = new List<int>();
+                        tokenIndex[key] = bucket;
+                    }
+                    bucket.Add(cIdx);
+                }
             }
 
             using var mainDb = OpenDb(MainDbPath);
@@ -818,6 +1165,8 @@ public sealed class DatabaseManager
             }
 
             stats.TotalSubscribers = subscribers.Count;
+            var candidateIds = new HashSet<int>();
+
             extraDb.BeginTransaction();
             try
             {
@@ -834,12 +1183,14 @@ public sealed class DatabaseManager
                     string matchedName = "";
                     string matchedPhone = "";
                     string matchType = "unlinked";
+                    int matchScore = 0;
 
                     if (ArabicUtils.IsValidPhone(s.Phone) && byLast9.TryGetValue(last9, out var exact))
                     {
                         matchedName = exact.Name;
                         matchedPhone = exact.Phone;
                         matchType = "exact_phone";
+                        matchScore = 100;
                         stats.MatchedByPhone++;
                     }
                     else if (ArabicUtils.IsValidPhone(s.Phone))
@@ -847,15 +1198,28 @@ public sealed class DatabaseManager
                         matchedName = "";
                         matchedPhone = last9;
                         matchType = "db_only";
+                        matchScore = 100;
                         stats.MatchedByPhone++;
                     }
                     else
                     {
+                        var subTokens = ArabicUtils.TokenizeNameForMatch(s.Name);
+                        candidateIds.Clear();
+                        foreach (var st in subTokens)
+                        {
+                            string key = st.Length >= 3 ? st.Substring(0, 3) : st;
+                            if (tokenIndex.TryGetValue(key, out var bucket))
+                            {
+                                foreach (int idx in bucket) candidateIds.Add(idx);
+                            }
+                        }
+
                         double bestScore = 0;
                         (string Name, string Phone) best = ("", "");
-                        foreach (var ct in uniqueContacts)
+                        foreach (int idx in candidateIds)
                         {
-                            double sc = ArabicUtils.NameSimilarityScore(s.Name, ct.Name);
+                            var ct = uniqueContacts[idx];
+                            double sc = ArabicUtils.NameSimilarityFromTokens(subTokens, ct.Tokens);
                             if (sc > bestScore)
                             {
                                 bestScore = sc;
@@ -868,6 +1232,7 @@ public sealed class DatabaseManager
                             matchedName = best.Name;
                             matchedPhone = best.Phone;
                             matchType = "suggested_name";
+                            matchScore = (int)Math.Round(bestScore * 100.0);
                             stats.SuggestedByName++;
                         }
                         else
@@ -881,6 +1246,7 @@ public sealed class DatabaseManager
                     cv.Put("linked_contact_name", matchedName);
                     cv.Put("linked_contact_phone", matchedPhone);
                     cv.Put("match_type", matchType);
+                    cv.Put("match_score", matchScore);
                     if (chk.MoveToFirst())
                         extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { s.Id.ToString() });
                     else
@@ -896,27 +1262,6 @@ public sealed class DatabaseManager
             finally { extraDb.EndTransaction(); }
 
             return stats;
-        }
-    }
-
-    public (bool Ok, string Message) AcceptAllContactSuggestions()
-    {
-        lock (_lock)
-        {
-            using var extraDb = OpenDb(ExtraDbPath);
-            int count = 0;
-            extraDb.BeginTransaction();
-            try
-            {
-                using var cv = new ContentValues();
-                cv.Put("match_type", "manual");
-                count = extraDb.Update("subscriber_extras", cv, "match_type = 'suggested_name' AND linked_contact_phone <> ''", null);
-                extraDb.SetTransactionSuccessful();
-            }
-            finally { extraDb.EndTransaction(); }
-
-            if (count == 0) return (false, "لا توجد اقتراحات بانتظار الاعتماد");
-            return (true, $"تم اعتماد {count} اقتراح محلياً دون تعديل قاعدة المسؤول");
         }
     }
 

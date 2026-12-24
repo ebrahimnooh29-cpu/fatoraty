@@ -30,6 +30,7 @@ public sealed class CollectingAdapter : BaseAdapter
         NotifyDataSetChanged();
     }
 
+    public List<CollectingRow> CurrentItems => _items;
     public CollectingRow GetRow(int position) => _items[position];
     public override int Count => _items.Count;
     public override Java.Lang.Object GetItem(int position) => position;
@@ -132,23 +133,27 @@ public sealed class ReadingAdapter : BaseAdapter
     private readonly Context _ctx;
     private AppTheme _theme;
     private bool _arabicDigits;
+    private int _fallbackLimit;
     private List<ReadingRow> _items = new();
 
-    public ReadingAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    public ReadingAdapter(Context ctx, AppTheme theme, bool arabicDigits, int fallbackLimit)
     {
         _ctx = ctx;
         _theme = theme;
         _arabicDigits = arabicDigits;
+        _fallbackLimit = fallbackLimit;
     }
 
-    public void UpdateData(List<ReadingRow> items, AppTheme theme, bool arabicDigits)
+    public void UpdateData(List<ReadingRow> items, AppTheme theme, bool arabicDigits, int fallbackLimit)
     {
         _items = items;
         _theme = theme;
         _arabicDigits = arabicDigits;
+        _fallbackLimit = fallbackLimit;
         NotifyDataSetChanged();
     }
 
+    public List<ReadingRow> CurrentItems => _items;
     public ReadingRow GetRow(int position) => _items[position];
     public override int Count => _items.Count;
     public override Java.Lang.Object GetItem(int position) => position;
@@ -186,7 +191,7 @@ public sealed class ReadingAdapter : BaseAdapter
                 NameTv = MakeCell(3.0f, GravityFlags.Right | GravityFlags.CenterVertical, false),
                 PrevTv = MakeCell(1.1f, GravityFlags.Center, false),
                 CurrTv = MakeCell(1.1f, GravityFlags.Center, true),
-                UsageTv = MakeCell(0.95f, GravityFlags.Center, false)
+                UsageTv = MakeCell(0.95f, GravityFlags.Center, true)
             };
             row.AddView(h.IdTv);
             row.AddView(h.NameTv);
@@ -197,15 +202,21 @@ public sealed class ReadingAdapter : BaseAdapter
         }
 
         var item = _items[position];
+        bool isUnusual = item.CurrentReading.HasValue &&
+            ArabicUtils.AnalyzeConsumption(item.HistoricalUsages, item.Usage, _fallbackLimit).IsUnusual;
+
         Color bg = item.State == "1"
             ? _theme.RowStopped
-            : (position % 2 == 0 ? _theme.RowEven : _theme.RowOdd);
+            : (isUnusual ? _theme.RowAnomaly : (position % 2 == 0 ? _theme.RowEven : _theme.RowOdd));
         row.SetBackgroundColor(bg);
 
         h.IdTv.SetTextColor(_theme.Muted);
         h.IdTv.Text = ArabicUtils.FormatNum(item.Id, _arabicDigits);
 
-        string nm = item.Name + (item.State == "1" ? " (موقوف)" : "");
+        string nm = item.Name;
+        if (isUnusual) nm += " ⚠️";
+        if (!string.IsNullOrEmpty(item.Note)) nm += " 📝";
+        if (item.State == "1") nm += " (موقوف)";
         h.NameTv.SetTextColor(_theme.Text);
         h.NameTv.Text = nm;
 
@@ -216,7 +227,7 @@ public sealed class ReadingAdapter : BaseAdapter
         {
             h.CurrTv.SetTextColor(_theme.Success);
             h.CurrTv.Text = ArabicUtils.FormatNum(item.CurrentReading.Value, _arabicDigits);
-            h.UsageTv.SetTextColor(_theme.Warning);
+            h.UsageTv.SetTextColor(isUnusual ? _theme.Warning : _theme.Success);
             h.UsageTv.Text = ArabicUtils.FormatNum(item.Usage, _arabicDigits);
         }
         else

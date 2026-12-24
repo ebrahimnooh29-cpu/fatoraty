@@ -60,6 +60,17 @@ public static class BackupStorageHelper
         }
     }
 
+    public static void AppendCrashLog(Context context, string source, Exception? ex)
+    {
+        try
+        {
+            string logText = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ({source})\n{ex}\n--------------------\n";
+            string localLog = System.IO.Path.Combine(context.FilesDir?.AbsolutePath ?? "", "crash_log.txt");
+            File.AppendAllText(localLog, logText);
+        }
+        catch { }
+    }
+
     public static List<BackupEntry> ListDownloadsFatoratyBackups(Context context)
     {
         var list = new List<BackupEntry>();
@@ -90,6 +101,7 @@ public static class BackupStorageHelper
                     string dtStr = modSec > 0
                         ? DateTimeOffset.FromUnixTimeSeconds(modSec).LocalDateTime.ToString("yyyy-MM-dd HH:mm")
                         : "";
+                    bool isExtra = name.StartsWith("local_extra", StringComparison.OrdinalIgnoreCase);
                     list.Add(new BackupEntry
                     {
                         FileName = name,
@@ -97,6 +109,7 @@ public static class BackupStorageHelper
                         CreatedAt = dtStr,
                         SizeBytes = size,
                         IsExternalDownload = true,
+                        IsLocalExtra = isExtra,
                         ExternalUriOrPath = uri?.ToString() ?? ""
                     });
                 }
@@ -109,6 +122,7 @@ public static class BackupStorageHelper
                 if (!Directory.Exists(targetDir)) return list;
                 foreach (var fi in new DirectoryInfo(targetDir).GetFiles("*.db").OrderByDescending(f => f.LastWriteTime))
                 {
+                    bool isExtra = fi.Name.StartsWith("local_extra", StringComparison.OrdinalIgnoreCase);
                     list.Add(new BackupEntry
                     {
                         FileName = fi.Name,
@@ -116,6 +130,7 @@ public static class BackupStorageHelper
                         CreatedAt = fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm"),
                         SizeBytes = fi.Length,
                         IsExternalDownload = true,
+                        IsLocalExtra = isExtra,
                         ExternalUriOrPath = fi.FullName
                     });
                 }
@@ -129,7 +144,7 @@ public static class BackupStorageHelper
     {
         try
         {
-            string tmp = System.IO.Path.Combine(context.CacheDir?.AbsolutePath ?? "", "ext_restore_tmp.db");
+            string tmp = System.IO.Path.Combine(context.CacheDir?.AbsolutePath ?? "", $"ext_restore_{Guid.NewGuid():N}.db");
             if (entry.ExternalUriOrPath.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
             {
                 var uri = Android.Net.Uri.Parse(entry.ExternalUriOrPath);
@@ -150,6 +165,32 @@ public static class BackupStorageHelper
         catch (Exception ex)
         {
             return (false, "تعذر قراءة النسخة الخارجية: " + ex.Message);
+        }
+    }
+
+    public static (bool Ok, string Message) DeleteExternalBackup(Context context, BackupEntry entry)
+    {
+        try
+        {
+            if (entry.ExternalUriOrPath.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
+            {
+                var uri = Android.Net.Uri.Parse(entry.ExternalUriOrPath);
+                if (uri == null) return (false, "رابط الملف غير صالح");
+                int deleted = context.ContentResolver?.Delete(uri, null, null) ?? 0;
+                return deleted > 0
+                    ? (true, "تم حذف النسخة من Download/Fatoraty")
+                    : (false, "تعذر حذف الملف (قد يكون مملوكاً لتطبيق آخر؛ احذفه من مدير الملفات)");
+            }
+            else
+            {
+                if (File.Exists(entry.ExternalUriOrPath))
+                    File.Delete(entry.ExternalUriOrPath);
+                return (true, "تم حذف النسخة من Download/Fatoraty");
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, "تعذر حذف النسخة: " + ex.Message);
         }
     }
 }

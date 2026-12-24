@@ -28,16 +28,28 @@ public sealed partial class MainActivity : Activity
     private const int ReqPickArchiveDb = 1003;
     private const int ReqContactsPerm = 2001;
 
+    private static bool _crashHandlersInstalled = false;
+
     private DatabaseManager _db = null!;
     private BootstrapPayload _data = new();
     private AppTheme _theme = new(true);
+    private Handler _uiHandler = null!;
+    private Java.Lang.Runnable? _colSearchDebounce;
+    private Java.Lang.Runnable? _readSearchDebounce;
 
-    // Tab management with dirty flags for instant switching
+    // Tab management with dirty flags
     private int _currentTab = 0;
     private readonly bool[] _dirtyTabs = { true, true, true, true, true };
     private readonly View[] _tabViews = new View[5];
     private readonly LinearLayout[] _navBtns = new LinearLayout[5];
     private readonly TextView[] _navLabels = new TextView[5];
+
+    // Root shell, subpage host & busy overlay
+    private LinearLayout _mainShell = null!;
+    private FrameLayout _subPageHost = null!;
+    private readonly Stack<View> _subPageStack = new();
+    private LinearLayout _busyOverlay = null!;
+    private TextView _busyLabel = null!;
 
     // Header elements (Edit status indicator is READ-ONLY, NO dark mode button here)
     private TextView _hdrTitle = null!;
@@ -56,6 +68,7 @@ public sealed partial class MainActivity : Activity
     private EditText _colAmtVal = null!;
     private LinearLayout _colVillagesRow = null!;
     private LinearLayout _colStatusRow = null!;
+    private TextView _colTodayTv = null!;
     private TextView _colSummaryTv = null!;
     private ListView _colListView = null!;
     private CollectingAdapter? _colAdapter;
@@ -101,6 +114,8 @@ public sealed partial class MainActivity : Activity
 
     // Async helpers
     private int _pendingContactSubId = 0;
+    private bool _pendingContactSaveToMainDb = false;
+    private Action? _pendingContactCallback;
     private TaskCompletionSource<bool>? _contactsPermTcs;
     private long _lastBackMs = 0;
 
@@ -111,6 +126,9 @@ public sealed partial class MainActivity : Activity
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         base.OnCreate(savedInstanceState);
+        InstallCrashHandlers();
+
+        _uiHandler = new Handler(Looper.MainLooper!);
         _db = new DatabaseManager(this);
         _data = _db.GetBootstrapData();
         _theme = new AppTheme(_data.Settings.DarkMode);
@@ -123,9 +141,26 @@ public sealed partial class MainActivity : Activity
         SwitchTab(0);
     }
 
+    private void InstallCrashHandlers()
+    {
+        if (_crashHandlersInstalled) return;
+        _crashHandlersInstalled = true;
+        var appCtx = ApplicationContext ?? this;
+
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            BackupStorageHelper.AppendCrashLog(appCtx, "AppDomain", e.ExceptionObject as Exception);
+        };
+        AndroidEnvironment.UnhandledExceptionRaiser += (_, e) =>
+        {
+            BackupStorageHelper.AppendCrashLog(appCtx, "AndroidEnv", e.Exception);
+        };
+    }
+
     private void RebuildEntireUiForThemeChange()
     {
         int prevTab = _currentTab;
+        _subPageStack.Clear();
         _theme = new AppTheme(_data.Settings.DarkMode);
         BuildRootUi();
         RefreshHeader();
@@ -143,6 +178,63 @@ public sealed partial class MainActivity : Activity
             ShowToast(toastMsg);
     }
 
+    private void RunBackgroundTask(string busyMsg, Func<(bool Ok, string Message)> work, Action? onSuccessUi = null)
+    {
+        ShowBusy(busyMsg);
+        _ = Task.Run(() =>
+        {
+            (bool Ok, string Message) res;
+            try
+            {
+                res = work();
+            }
+            catch (Exception ex)
+            {
+                BackupStorageHelper.AppendCrashLog(this, "BackgroundTask", ex);
+                res = (false, "حدث خطأ غير متوقع: " + ex.Message);
+            }
+
+            BootstrapPayload? fresh = null;
+            if (res.Ok)
+            {
+                try { fresh = _db.GetBootstrapData(); } catch { }
+            }
+
+            RunOnUiThread(() =>
+            {
+                HideBusy();
+                if (fresh != null)
+                {
+                    _data = fresh;
+                    RefreshHeader();
+                    MarkAllDirty();
+                    RefreshTabIfDirty(_currentTab);
+                }
+                if (!string.IsNullOrEmpty(res.Message))
+                    ShowToast(res.Message);
+                if (res.Ok)
+                    onSuccessUi?.Invoke();
+            });
+        });
+    }
+
+    private void ShowBusy(string message)
+    {
+        RunOnUiThread(() =>
+        {
+            if (_busyLabel != null) _busyLabel.Text = Fmt(message);
+            if (_busyOverlay != null) _busyOverlay.Visibility = ViewStates.Visible;
+        });
+    }
+
+    private void HideBusy()
+    {
+        RunOnUiThread(() =>
+        {
+            if (_busyOverlay != null) _busyOverlay.Visibility = ViewStates.Gone;
+        });
+    }
+
     private void MarkAllDirty()
     {
         for (int i = 0; i < _dirtyTabs.Length; i++)
@@ -157,8 +249,110 @@ public sealed partial class MainActivity : Activity
         });
     }
 
+    // ==================== FULL-SCREEN SUB-PAGE NAVIGATION ====================
+    private void OpenSubPage(View pageView, bool replaceTop = false)
+    {
+        UiKit.HideKeyboard(this);
+        if (replaceTop && _subPageStack.Count > 0)
+        {
+            var oldTop = _subPageStack.Pop();
+            _subPageHost.RemoveView(oldTop);
+        }
+        else if (_subPageStack.Count > 0)
+        {
+            _subPageStack.Peek().Visibility = ViewStates.Gone;
+        }
+
+        pageView.LayoutParameters = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent,
+            ViewGroup.LayoutParams.MatchParent);
+        _subPageStack.Push(pageView);
+        _subPageHost.AddView(pageView);
+        _subPageHost.Visibility = ViewStates.Visible;
+        _mainShell.Visibility = ViewStates.Gone;
+    }
+
+    private void CloseSubPage()
+    {
+        UiKit.HideKeyboard(this);
+        if (_subPageStack.Count == 0) return;
+
+        var top = _subPageStack.Pop();
+        _subPageHost.RemoveView(top);
+
+        if (_subPageStack.Count > 0)
+        {
+            _subPageStack.Peek().Visibility = ViewStates.Visible;
+        }
+        else
+        {
+            _subPageHost.Visibility = ViewStates.Gone;
+            _mainShell.Visibility = ViewStates.Visible;
+            RefreshTabIfDirty(_currentTab);
+        }
+    }
+
+    private LinearLayout CreateSubPageScaffold(string title, string? subtitle, out LinearLayout bodyContainer, out LinearLayout footerBar, Action? onBack = null)
+    {
+        var page = UiKit.VBox(this);
+        page.SetBackgroundColor(_theme.Bg);
+
+        // Top Bar with Back Arrow
+        var topBar = UiKit.HBox(this);
+        topBar.Background = UiKit.GradientBg(this, _theme.Primary, _theme.PrimaryDark);
+        int hp = UiKit.Dp(this, 10), vp = UiKit.Dp(this, 10);
+        topBar.SetPadding(hp, vp, hp, vp);
+        topBar.SetGravity(GravityFlags.CenterVertical);
+
+        var backBtn = UiKit.StyledBtn(this, "→ رجوع", Color.Argb(55, 255, 255, 255), Color.White, 10, 12.5f);
+        var blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+        blp.LeftMargin = UiKit.Dp(this, 10);
+        backBtn.LayoutParameters = blp;
+        backBtn.Click += (_, _) =>
+        {
+            if (onBack != null) onBack();
+            else CloseSubPage();
+        };
+        topBar.AddView(backBtn);
+
+        var titleCol = UiKit.VBox(this);
+        titleCol.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        titleCol.AddView(UiKit.Label(this, Fmt(title), Color.White, 15.5f, true));
+        if (!string.IsNullOrEmpty(subtitle))
+            titleCol.AddView(UiKit.Label(this, Fmt(subtitle), Color.ParseColor("#DBEAFE"), 11.5f, false));
+        topBar.AddView(titleCol);
+        page.AddView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+
+        // Main body container (weight=1 so footer stays anchored above keyboard!)
+        bodyContainer = UiKit.VBox(this, 10);
+        bodyContainer.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f);
+        page.AddView(bodyContainer);
+
+        // Fixed Footer Action Bar
+        var div = new View(this) { LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 1)) };
+        div.SetBackgroundColor(_theme.Border);
+        page.AddView(div);
+
+        footerBar = UiKit.HBox(this, 8);
+        footerBar.SetBackgroundColor(_theme.Card);
+        footerBar.SetGravity(GravityFlags.CenterVertical);
+        footerBar.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        page.AddView(footerBar);
+
+        return page;
+    }
+
     public override void OnBackPressed()
     {
+        if (_busyOverlay != null && _busyOverlay.Visibility == ViewStates.Visible)
+            return;
+
+        if (_subPageStack.Count > 0)
+        {
+            CloseSubPage();
+            return;
+        }
+
         if (_currentTab != 0)
         {
             SwitchTab(0);
@@ -178,9 +372,16 @@ public sealed partial class MainActivity : Activity
 
     private void BuildRootUi()
     {
-        var root = UiKit.VBox(this);
-        root.SetBackgroundColor(_theme.Bg);
-        root.LayoutParameters = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
+        var outerFrame = new FrameLayout(this)
+        {
+            LayoutDirection = Android.Views.LayoutDirection.Rtl,
+            LayoutParameters = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent)
+        };
+        outerFrame.SetBackgroundColor(_theme.Bg);
+
+        _mainShell = UiKit.VBox(this);
+        _mainShell.SetBackgroundColor(_theme.Bg);
+        _mainShell.LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
 
         // 1. Top Header Bar (Title + Cycle + READ-ONLY Edit Status Badge; NO dark mode toggle)
         var header = UiKit.HBox(this);
@@ -197,7 +398,6 @@ public sealed partial class MainActivity : Activity
         titleCol.AddView(_hdrSubtitle);
         header.AddView(titleCol);
 
-        // Read-only Edit Mode status indicator (does NOT toggle edit mode!)
         _editStatusBadge = UiKit.Label(this, "", Color.White, 11.5f, true, GravityFlags.Center);
         int bph = UiKit.Dp(this, 10), bpv = UiKit.Dp(this, 6);
         _editStatusBadge.SetPadding(bph, bpv, bph, bpv);
@@ -208,9 +408,9 @@ public sealed partial class MainActivity : Activity
         };
         header.AddView(_editStatusBadge);
 
-        root.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        _mainShell.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        // 2. Main Tab Container (5 persistent views toggled via Visibility)
+        // 2. Main Tab Container
         var contentFrame = new FrameLayout(this)
         {
             LayoutDirection = Android.Views.LayoutDirection.Rtl,
@@ -229,12 +429,12 @@ public sealed partial class MainActivity : Activity
             contentFrame.AddView(_tabViews[i], new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         }
 
-        root.AddView(contentFrame);
+        _mainShell.AddView(contentFrame);
 
         // 3. Bottom Navigation Bar (5 Tabs)
         var divider = new View(this) { LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 1)) };
         divider.SetBackgroundColor(_theme.Border);
-        root.AddView(divider);
+        _mainShell.AddView(divider);
 
         var navBar = UiKit.HBox(this);
         navBar.SetBackgroundColor(_theme.NavBg);
@@ -269,8 +469,40 @@ public sealed partial class MainActivity : Activity
             navBar.AddView(btn);
         }
 
-        root.AddView(navBar);
-        SetContentView(root);
+        _mainShell.AddView(navBar);
+        outerFrame.AddView(_mainShell);
+
+        // 4. Full-Screen SubPage Host
+        _subPageHost = new FrameLayout(this)
+        {
+            LayoutDirection = Android.Views.LayoutDirection.Rtl,
+            Visibility = ViewStates.Gone,
+            LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent)
+        };
+        outerFrame.AddView(_subPageHost);
+
+        // 5. Non-blocking Busy Loading Overlay
+        _busyOverlay = UiKit.VBox(this);
+        _busyOverlay.SetGravity(GravityFlags.Center);
+        _busyOverlay.SetBackgroundColor(Color.Argb(180, 2, 6, 23));
+        _busyOverlay.Clickable = true;
+        _busyOverlay.Visibility = ViewStates.Gone;
+        _busyOverlay.LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
+
+        var busyBox = UiKit.VBox(this, 18);
+        busyBox.SetGravity(GravityFlags.Center);
+        busyBox.Background = UiKit.RoundedBg(this, _theme.Card, 14, _theme.Primary, 1);
+        var pb = new ProgressBar(this);
+        busyBox.AddView(pb);
+        _busyLabel = UiKit.Label(this, "جاري المعالجة...", _theme.Text, 13.5f, true, GravityFlags.Center);
+        var blblLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+        blblLp.TopMargin = UiKit.Dp(this, 10);
+        _busyLabel.LayoutParameters = blblLp;
+        busyBox.AddView(_busyLabel);
+        _busyOverlay.AddView(busyBox);
+        outerFrame.AddView(_busyOverlay);
+
+        SetContentView(outerFrame);
     }
 
     private void RefreshHeader()
@@ -302,6 +534,7 @@ public sealed partial class MainActivity : Activity
 
     private void SwitchTab(int tabIdx)
     {
+        UiKit.HideKeyboard(this);
         _currentTab = tabIdx;
         for (int i = 0; i < 5; i++)
         {
@@ -342,6 +575,13 @@ public sealed partial class MainActivity : Activity
         }
     }
 
+    private void ScheduleDebounced(ref Java.Lang.Runnable? slot, Action action, int delayMs = 150)
+    {
+        if (slot != null) _uiHandler.RemoveCallbacks(slot);
+        slot = new Java.Lang.Runnable(action);
+        _uiHandler.PostDelayed(slot, delayMs);
+    }
+
     // ==================== TAB 1: COLLECTING ====================
     private View BuildCollectingTab()
     {
@@ -352,7 +592,7 @@ public sealed partial class MainActivity : Activity
 
         _colSearch = UiKit.Input(this, _theme, "🔍 بحث بالاسم أو رقم الاشتراك...");
         _colSearch.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        _colSearch.TextChanged += (_, _) => RenderCollectingList();
+        _colSearch.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, RenderCollectingList);
         topRow.AddView(_colSearch);
 
         var filterToggle = UiKit.StyledBtn(this, "⚙️ فرز", _theme.Card, _theme.Text, 10, 11.5f);
@@ -404,7 +644,7 @@ public sealed partial class MainActivity : Activity
 
         _colAmtVal = UiKit.Input(this, _theme, "المبلغ...", InputTypes.ClassNumber);
         _colAmtVal.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.2f);
-        _colAmtVal.TextChanged += (_, _) => RenderCollectingList();
+        _colAmtVal.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, RenderCollectingList);
 
         amtRow.AddView(_colAmtFieldSpinner);
         amtRow.AddView(_colAmtOpSpinner);
@@ -429,9 +669,20 @@ public sealed partial class MainActivity : Activity
         sScroll.AddView(_colStatusRow);
         root.AddView(sScroll);
 
-        _colSummaryTv = UiKit.Label(this, "", _theme.Success, 12.5f, true, GravityFlags.Center);
+        // Today Collection Strip
+        _colTodayTv = UiKit.Label(this, "", _theme.Success, 12f, true, GravityFlags.Center);
+        _colTodayTv.Background = UiKit.RoundedBg(this, Color.Argb(30, 16, 185, 129), 9, _theme.Success, 1);
+        int tpv = UiKit.Dp(this, 6), tph = UiKit.Dp(this, 8);
+        _colTodayTv.SetPadding(tph, tpv, tph, tpv);
+        var todayLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        todayLp.BottomMargin = UiKit.Dp(this, 5);
+        _colTodayTv.LayoutParameters = todayLp;
+        _colTodayTv.Click += (_, _) => OpenTodayReceiptsPage();
+        root.AddView(_colTodayTv);
+
+        _colSummaryTv = UiKit.Label(this, "", _theme.Success, 12f, true, GravityFlags.Center);
         _colSummaryTv.Background = UiKit.RoundedBg(this, _theme.Card, 10, _theme.Primary, 1);
-        int spv = UiKit.Dp(this, 7), sph = UiKit.Dp(this, 8);
+        int spv = UiKit.Dp(this, 6), sph = UiKit.Dp(this, 8);
         _colSummaryTv.SetPadding(sph, spv, sph, spv);
         var sumLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         sumLp.BottomMargin = UiKit.Dp(this, 6);
@@ -461,7 +712,7 @@ public sealed partial class MainActivity : Activity
         _colListView.ItemClick += (_, e) =>
         {
             if (_colAdapter != null && e.Position >= 0 && e.Position < _colAdapter.Count)
-                OpenPaymentDialog(_colAdapter.GetRow(e.Position));
+                OpenPaymentPage(e.Position);
         };
         _colListView.ItemLongClick += (_, e) =>
         {
@@ -525,10 +776,8 @@ public sealed partial class MainActivity : Activity
         }
     }
 
-    private void RenderCollectingList()
+    private List<CollectingRow> ComputeFilteredCollectingList()
     {
-        if (_colAdapter == null) return;
-
         string q = (_colSearch?.Text ?? "").Trim();
         string amtRaw = ArabicUtils.ToAsciiDigits(_colAmtVal?.Text ?? "").Trim();
         bool hasAmt = int.TryParse(amtRaw, out int amtVal);
@@ -561,172 +810,41 @@ public sealed partial class MainActivity : Activity
             scored.Add((s, score));
         }
 
-        List<CollectingRow> list;
         if (!string.IsNullOrEmpty(q))
-        {
-            list = scored.OrderByDescending(x => x.Score).ThenBy(x => x.Row.CustomOrder).Select(x => x.Row).ToList();
-        }
-        else
-        {
-            IEnumerable<CollectingRow> src = scored.Select(x => x.Row);
-            list = _colSort switch
-            {
-                "id" => src.OrderBy(r => r.Id).ToList(),
-                "name" => src.OrderBy(r => r.Name, StringComparer.CurrentCulture).ToList(),
-                "remaining_desc" => src.OrderByDescending(r => r.Remaining).ThenBy(r => r.Id).ToList(),
-                "paid_desc" => src.OrderByDescending(r => r.Paid).ThenBy(r => r.Id).ToList(),
-                "bill_desc" => src.OrderByDescending(r => r.Bill).ThenBy(r => r.Id).ToList(),
-                _ => src.OrderBy(r => r.CustomOrder).ThenBy(r => r.Id).ToList()
-            };
-        }
+            return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Row.CustomOrder).Select(x => x.Row).ToList();
 
+        IEnumerable<CollectingRow> src = scored.Select(x => x.Row);
+        return _colSort switch
+        {
+            "id" => src.OrderBy(r => r.Id).ToList(),
+            "name" => src.OrderBy(r => r.Name, StringComparer.CurrentCulture).ToList(),
+            "remaining_desc" => src.OrderByDescending(r => r.Remaining).ThenBy(r => r.Id).ToList(),
+            "paid_desc" => src.OrderByDescending(r => r.Paid).ThenBy(r => r.Id).ToList(),
+            "bill_desc" => src.OrderByDescending(r => r.Bill).ThenBy(r => r.Id).ToList(),
+            _ => src.OrderBy(r => r.CustomOrder).ThenBy(r => r.Id).ToList()
+        };
+    }
+
+    private void RenderCollectingList()
+    {
+        if (_colAdapter == null) return;
+
+        _colTodayTv.Text = Fmt($"📅 تحصيل اليوم: {FmtN(_data.TodayCollectedSum, true)} ريال ({FmtN(_data.TodayReceiptCount)} سند)  •  اضغط لعرض السجل ◀");
+
+        var list = ComputeFilteredCollectingList();
         long billSum = 0, paidSum = 0;
         foreach (var r in list)
         {
             billSum += r.Bill;
             paidSum += r.Paid;
         }
+        string q = (_colSearch?.Text ?? "").Trim();
+        bool hasAmt = int.TryParse(ArabicUtils.ToAsciiDigits(_colAmtVal?.Text ?? "").Trim(), out _);
         bool isFiltered = _colVillage != "الكل" || _colStatus != "active" || !string.IsNullOrEmpty(q) || hasAmt;
         string suffix = isFiltered ? $" (مصفّى - {FmtN(list.Count)} مشترك)" : $" ({FmtN(list.Count)} مشترك)";
         _colSummaryTv.Text = Fmt($"مجموع ما تم تحصيله {FmtN(paidSum, true)} من أصل {FmtN(billSum, true)}{suffix}");
 
         _colAdapter.UpdateData(list, _theme, ArabicDigits);
-    }
-
-    private void OpenPaymentDialog(CollectingRow sub)
-    {
-        if (sub.Paid > 0 || sub.HasPayment)
-        {
-            var box = UiKit.DialogBox(this, _theme);
-            box.AddView(UiKit.Label(this, Fmt($"المشترك: {sub.Name} (رقم: {FmtN(sub.Id)})"), _theme.Text, 14f, true));
-            box.AddView(UiKit.Label(this, Fmt($"المنطقة: {sub.Village} | الفاتورة: {FmtN(sub.Bill, true)}"), _theme.Muted, 12.5f));
-            box.AddView(UiKit.Label(this, Fmt($"المحصل: {FmtN(sub.Paid, true)} 🔒 | الباقي: {FmtN(sub.Remaining, true)}"), _theme.Success, 13.5f, true));
-
-            var lockWarn = UiKit.Label(this, "المبلغ المتحصل مقفل بعد إدخاله ولا يمكن تعديله من التطبيق؛ المسؤول فقط يقوم بتعديله عند استلام النسخة.", _theme.Warning, 12f, true);
-            var wlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-            wlp.TopMargin = UiKit.Dp(this, 8);
-            wlp.BottomMargin = UiKit.Dp(this, 8);
-            lockWarn.LayoutParameters = wlp;
-            box.AddView(lockWarn);
-
-            var noteInput = UiKit.Input(this, _theme, "ملاحظة محلية (تحفظ في local_extra.db فقط)...");
-            noteInput.Text = sub.Note;
-            box.AddView(noteInput);
-
-            UiKit.DialogBuilder(this, _theme)
-                .SetTitle("تفاصيل التحصيل (مقفل)")
-                .SetView(box)
-                .SetPositiveButton("حفظ الملاحظة المحلية", (_, _) =>
-                {
-                    _db.SaveLocalNoteOnly(sub.Id, noteInput.Text?.Trim() ?? "");
-                    ReloadDataAndRefreshCurrent("تم حفظ الملاحظة المحلية فقط دون تعديل قاعدة المسؤول");
-                })
-                .SetNeutralButton("💬 واتساب / SMS", (_, _) => OpenSubscriberActionsDialog(sub))
-                .SetNegativeButton("إغلاق", (_, _) => { })
-                .Show();
-            return;
-        }
-
-        if (!_data.Settings.AllowEditData)
-        {
-            ShowToast("وضع الإدخال والتعديل مغلق حالياً (يمكن تفعيله من الإعدادات)");
-            return;
-        }
-
-        var container = UiKit.DialogBox(this, _theme);
-        container.AddView(UiKit.Label(this, Fmt($"{sub.Name} (رقم: {FmtN(sub.Id)})"), _theme.Text, 14f, true));
-        container.AddView(UiKit.Label(this, Fmt($"المنطقة: {sub.Village} | الفاتورة: {FmtN(sub.Bill, true)} ريال"), _theme.Muted, 12.5f));
-        container.AddView(UiKit.Label(this, "تنبيه: بمجرد تأكيد المبلغ سيُقفل تلقائياً ولا يمكن تعديله لاحقاً من التطبيق.", _theme.Warning, 11.5f, true));
-
-        var amtInput = UiKit.Input(this, _theme, "المبلغ المتحصل...", InputTypes.ClassNumber);
-        var ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        ilp.TopMargin = UiKit.Dp(this, 8);
-        amtInput.LayoutParameters = ilp;
-        container.AddView(amtInput);
-
-        var fullBtn = UiKit.StyledBtn(this, Fmt($"تعبئة المبلغ كاملاً ({FmtN(sub.Bill, true)})"), _theme.Primary, Color.White, 8, 12f);
-        var flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        flp.TopMargin = UiKit.Dp(this, 6);
-        flp.BottomMargin = UiKit.Dp(this, 8);
-        fullBtn.LayoutParameters = flp;
-        fullBtn.Click += (_, _) => amtInput.Text = sub.Bill.ToString();
-        container.AddView(fullBtn);
-
-        var noteEt = UiKit.Input(this, _theme, "ملاحظة محلية (اختياري)...");
-        noteEt.Text = sub.Note;
-        container.AddView(noteEt);
-
-        UiKit.DialogBuilder(this, _theme)
-            .SetTitle("إدخال مبلغ متحصل")
-            .SetView(container)
-            .SetPositiveButton("تأكيد وقفل المبلغ", (_, _) =>
-            {
-                string raw = ArabicUtils.ToAsciiDigits(amtInput.Text ?? "").Trim();
-                if (!int.TryParse(raw, out int amt) || amt <= 0)
-                {
-                    ShowToast("يرجى إدخال مبلغ صحيح أكبر من صفر");
-                    return;
-                }
-                var res = _db.RecordPayment(new PayRequest
-                {
-                    Id = sub.Id,
-                    AmountAdded = amt,
-                    Note = noteEt.Text?.Trim() ?? ""
-                });
-                if (res.Ok) ReloadDataAndRefreshCurrent(res.Message);
-                else ShowToast(res.Message);
-            })
-            .SetNeutralButton("💬 مراسلة", (_, _) => OpenSubscriberActionsDialog(sub))
-            .SetNegativeButton("إلغاء", (_, _) => { })
-            .Show();
-    }
-
-    private void OpenSubscriberActionsDialog(CollectingRow sub)
-    {
-        string phone = !string.IsNullOrEmpty(sub.LinkedContactPhone) ? sub.LinkedContactPhone : sub.Phone;
-        string tpl = sub.Paid > 0 && sub.Remaining <= 0
-            ? _data.Settings.TplPaid
-            : (sub.Paid > 0 ? _data.Settings.TplPartial : _data.Settings.TplUnpaid);
-
-        string msgText = tpl
-            .Replace("{الاسم}", sub.Name)
-            .Replace("{رقم_المشترك}", FmtN(sub.Id))
-            .Replace("{الدورة}", Fmt($"{sub.Month}/{sub.Year}"))
-            .Replace("{قيمة_الفاتورة}", FmtN(sub.Bill, true))
-            .Replace("{المحصل}", FmtN(sub.Paid, true))
-            .Replace("{المتبقي}", FmtN(sub.Remaining, true));
-
-        var box = UiKit.DialogBox(this, _theme);
-        box.AddView(UiKit.Label(this, Fmt($"{sub.Name} ({FmtN(sub.Id)})"), _theme.Text, 14f, true));
-        box.AddView(UiKit.Label(this, Fmt($"الهاتف: {(string.IsNullOrEmpty(phone) ? "غير مسجل" : phone)}"), _theme.Muted, 12.5f));
-
-        var phoneEt = UiKit.Input(this, _theme, "رقم الهاتف...", InputTypes.ClassPhone);
-        phoneEt.Text = phone;
-        var plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        plp.TopMargin = UiKit.Dp(this, 6);
-        plp.BottomMargin = UiKit.Dp(this, 6);
-        phoneEt.LayoutParameters = plp;
-        box.AddView(phoneEt);
-
-        var msgEt = new EditText(this)
-        {
-            Text = msgText,
-            Gravity = GravityFlags.Right | GravityFlags.Top
-        };
-        msgEt.SetMinLines(3);
-        msgEt.SetTextColor(_theme.Text);
-        msgEt.Background = UiKit.RoundedBg(this, _theme.CardAlt, 8, _theme.Border, 1);
-        int mp = UiKit.Dp(this, 8);
-        msgEt.SetPadding(mp, mp, mp, mp);
-        box.AddView(msgEt);
-
-        UiKit.DialogBuilder(this, _theme)
-            .SetTitle("تواصل مع المشترك")
-            .SetView(box)
-            .SetPositiveButton("واتساب", (_, _) => SendMessageExternal("whatsapp", phoneEt.Text ?? "", msgEt.Text ?? ""))
-            .SetNeutralButton("رسالة SMS", (_, _) => SendMessageExternal("sms", phoneEt.Text ?? "", msgEt.Text ?? ""))
-            .SetNegativeButton("اتصال", (_, _) => SendMessageExternal("call", phoneEt.Text ?? "", ""))
-            .Show();
     }
 
     // ==================== TAB 2: READINGS ====================
@@ -738,7 +856,7 @@ public sealed partial class MainActivity : Activity
         topRow.SetGravity(GravityFlags.CenterVertical);
         _readSearch = UiKit.Input(this, _theme, "🔍 بحث بالاسم أو رقم الاشتراك...");
         _readSearch.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        _readSearch.TextChanged += (_, _) => RenderReadingList();
+        _readSearch.TextChanged += (_, _) => ScheduleDebounced(ref _readSearchDebounce, RenderReadingList);
         topRow.AddView(_readSearch);
 
         _readSortSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "يدوي", "الرقم", "الاسم", "الاستهلاك" });
@@ -796,12 +914,12 @@ public sealed partial class MainActivity : Activity
             FastScrollEnabled = true,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
-        _readAdapter = new ReadingAdapter(this, _theme, ArabicDigits);
+        _readAdapter = new ReadingAdapter(this, _theme, ArabicDigits, _data.Settings.HighConsumptionLimit);
         _readListView.Adapter = _readAdapter;
         _readListView.ItemClick += (_, e) =>
         {
             if (_readAdapter != null && e.Position >= 0 && e.Position < _readAdapter.Count)
-                OpenReadingDialog(_readAdapter.GetRow(e.Position));
+                OpenReadingPage(e.Position);
         };
         root.AddView(_readListView);
         return root;
@@ -825,19 +943,27 @@ public sealed partial class MainActivity : Activity
             _readVillagesRow.AddView(chip);
         }
 
+        int fallbackLim = _data.Settings.HighConsumptionLimit;
+        int unusualCount = _data.Readings.Count(s =>
+            (_readVillage == "الكل" || s.Village == _readVillage) &&
+            s.CurrentReading.HasValue &&
+            ArabicUtils.AnalyzeConsumption(s.HistoricalUsages, s.Usage, fallbackLim).IsUnusual);
+
         _readStatusRow.RemoveAllViews();
-        var statuses = new (string Key, string Label)[]
+        var statuses = new (string Key, string Label, bool IsWarn)[]
         {
-            ("active", "النشطين"),
-            ("unread", "لم تُقرأ بعد"),
-            ("read", "تمت قراءتها"),
-            ("stopped", "موقوفين"),
-            ("all", "الكل")
+            ("active", "النشطين", false),
+            ("unread", "لم تُقرأ بعد", false),
+            ("read", "تمت قراءتها", false),
+            ("unusual", Fmt($"استهلاك غير معتاد ⚠️ ({FmtN(unusualCount)})"), true),
+            ("zero", "استهلاك صفري", false),
+            ("stopped", "موقوفين", false),
+            ("all", "الكل", false)
         };
         foreach (var st in statuses)
         {
             var cap = st;
-            var chip = UiKit.Chip(this, _theme, cap.Label, _readStatus == cap.Key);
+            var chip = UiKit.Chip(this, _theme, cap.Label, _readStatus == cap.Key, cap.IsWarn ? _theme.Warning : null);
             chip.Click += (_, _) =>
             {
                 _readStatus = cap.Key;
@@ -848,11 +974,11 @@ public sealed partial class MainActivity : Activity
         }
     }
 
-    private void RenderReadingList()
+    private List<ReadingRow> ComputeFilteredReadingList()
     {
-        if (_readAdapter == null) return;
-
         string q = (_readSearch?.Text ?? "").Trim();
+        int fallbackLim = _data.Settings.HighConsumptionLimit;
+
         var scored = new List<(ReadingRow Row, int Score)>();
         foreach (var s in _data.Readings)
         {
@@ -861,6 +987,12 @@ public sealed partial class MainActivity : Activity
             if (_readStatus == "stopped" && s.State != "1") continue;
             if (_readStatus == "unread" && !(s.State == "0" && !s.CurrentReading.HasValue)) continue;
             if (_readStatus == "read" && !s.CurrentReading.HasValue) continue;
+            if (_readStatus == "zero" && !(s.CurrentReading.HasValue && s.Usage == 0)) continue;
+            if (_readStatus == "unusual")
+            {
+                if (!s.CurrentReading.HasValue) continue;
+                if (!ArabicUtils.AnalyzeConsumption(s.HistoricalUsages, s.Usage, fallbackLim).IsUnusual) continue;
+            }
 
             int score = 0;
             if (!string.IsNullOrEmpty(q))
@@ -871,123 +1003,27 @@ public sealed partial class MainActivity : Activity
             scored.Add((s, score));
         }
 
-        List<ReadingRow> list;
         if (!string.IsNullOrEmpty(q))
-        {
-            list = scored.OrderByDescending(x => x.Score).ThenBy(x => x.Row.CustomOrder).Select(x => x.Row).ToList();
-        }
-        else
-        {
-            IEnumerable<ReadingRow> src = scored.Select(x => x.Row);
-            list = _readSort switch
-            {
-                "id" => src.OrderBy(r => r.Id).ToList(),
-                "name" => src.OrderBy(r => r.Name, StringComparer.CurrentCulture).ToList(),
-                "usage_desc" => src.OrderByDescending(r => r.Usage).ThenBy(r => r.Id).ToList(),
-                _ => src.OrderBy(r => r.CustomOrder).ThenBy(r => r.Id).ToList()
-            };
-        }
+            return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Row.CustomOrder).Select(x => x.Row).ToList();
 
+        IEnumerable<ReadingRow> src = scored.Select(x => x.Row);
+        return _readSort switch
+        {
+            "id" => src.OrderBy(r => r.Id).ToList(),
+            "name" => src.OrderBy(r => r.Name, StringComparer.CurrentCulture).ToList(),
+            "usage_desc" => src.OrderByDescending(r => r.Usage).ThenBy(r => r.Id).ToList(),
+            _ => src.OrderBy(r => r.CustomOrder).ThenBy(r => r.Id).ToList()
+        };
+    }
+
+    private void RenderReadingList()
+    {
+        if (_readAdapter == null) return;
+        var list = ComputeFilteredReadingList();
         int readDone = list.Count(r => r.CurrentReading.HasValue);
         long usageSum = list.Sum(r => (long)r.Usage);
         _readSummaryTv.Text = Fmt($"تمت قراءة {FmtN(readDone)} من أصل {FmtN(list.Count)} | إجمالي الاستهلاك: {FmtN(usageSum, true)}");
-        _readAdapter.UpdateData(list, _theme, ArabicDigits);
-    }
-
-    private void OpenReadingDialog(ReadingRow sub)
-    {
-        if (!_data.Settings.AllowEditData)
-        {
-            ShowToast("وضع الإدخال والتعديل مغلق حالياً (يمكن تفعيله من الإعدادات)");
-            return;
-        }
-
-        var box = UiKit.DialogBox(this, _theme);
-        box.AddView(UiKit.Label(this, Fmt($"{sub.Name} (رقم: {FmtN(sub.Id)})"), _theme.Text, 14f, true));
-        box.AddView(UiKit.Label(this, Fmt($"المنطقة: {sub.Village} | القراءة السابقة: {FmtN(sub.PrevReading)}"), _theme.Muted, 13f, true));
-
-        var previewTv = UiKit.Label(this, "أدخل قراءة حالية ≥ القراءة السابقة (التعديل فوق السابقة متاح)", _theme.Success, 12f, true);
-        var plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        plp.TopMargin = UiKit.Dp(this, 6);
-        plp.BottomMargin = UiKit.Dp(this, 6);
-        previewTv.LayoutParameters = plp;
-        box.AddView(previewTv);
-
-        var curEt = UiKit.Input(this, _theme, "القراءة الحالية...", InputTypes.ClassNumber);
-        if (sub.CurrentReading.HasValue) curEt.Text = sub.CurrentReading.Value.ToString();
-        curEt.TextChanged += (_, _) =>
-        {
-            string raw = ArabicUtils.ToAsciiDigits(curEt.Text ?? "").Trim();
-            if (int.TryParse(raw, out int val))
-            {
-                if (val < sub.PrevReading)
-                {
-                    previewTv.SetTextColor(_theme.Danger);
-                    previewTv.Text = Fmt($"مرفوض: القراءة ({FmtN(val)}) أقل من السابقة ({FmtN(sub.PrevReading)}) ولن تُحفظ!");
-                }
-                else
-                {
-                    int diff = val - sub.PrevReading;
-                    previewTv.SetTextColor(diff > _data.Settings.HighConsumptionLimit ? _theme.Warning : _theme.Success);
-                    previewTv.Text = Fmt($"الاستهلاك المحسوب: {FmtN(diff)} وحدة" + (diff > _data.Settings.HighConsumptionLimit ? " (مرتفع!)" : ""));
-                }
-            }
-            else
-            {
-                previewTv.SetTextColor(_theme.Muted);
-                previewTv.Text = "أدخل رقماً صحيحاً";
-            }
-        };
-        box.AddView(curEt);
-
-        var noteEt = UiKit.Input(this, _theme, "ملاحظة محلية (اختياري)...");
-        var nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        nlp.TopMargin = UiKit.Dp(this, 8);
-        noteEt.LayoutParameters = nlp;
-        noteEt.Text = sub.Note;
-        box.AddView(noteEt);
-
-        var dlg = UiKit.DialogBuilder(this, _theme)
-            .SetTitle("إدخال / تعديل القراءة")
-            .SetView(box)
-            .SetPositiveButton("حفظ القراءة", (EventHandler<DialogClickEventArgs>?)null)
-            .SetNegativeButton("إلغاء", (_, _) => { })
-            .Create();
-
-        dlg.Show();
-        var saveBtn = dlg.GetButton((int)DialogButtonType.Positive);
-        if (saveBtn != null)
-        {
-            saveBtn.Click += (_, _) =>
-            {
-                string raw = ArabicUtils.ToAsciiDigits(curEt.Text ?? "").Trim();
-                if (!int.TryParse(raw, out int val))
-                {
-                    ShowToast("يرجى إدخال قيمة رقمية صحيحة");
-                    return;
-                }
-                if (val < sub.PrevReading)
-                {
-                    ShowToast($"مرفوض: لا يمكن حفظ قراءة ({FmtN(val)}) أقل من السابقة ({FmtN(sub.PrevReading)})");
-                    return;
-                }
-                var res = _db.SaveReading(new ReadRequest
-                {
-                    Id = sub.Id,
-                    CurrentReading = val,
-                    Note = noteEt.Text?.Trim() ?? ""
-                });
-                if (res.Ok)
-                {
-                    dlg.Dismiss();
-                    ReloadDataAndRefreshCurrent(res.Message);
-                }
-                else
-                {
-                    ShowToast(res.Message);
-                }
-            };
-        }
+        _readAdapter.UpdateData(list, _theme, ArabicDigits, _data.Settings.HighConsumptionLimit);
     }
 
     // ==================== TAB 3: REPORTS ====================
@@ -1002,10 +1038,10 @@ public sealed partial class MainActivity : Activity
         {
             "شامل (الكل)",
             "المتحصل",
-            "المؤجل (مسدد جزئياً)",
+            "المؤجل (جزئي)",
             "غير المسددين",
-            "حسب المنطقة (ترويسة ثابتة)",
-            "تقرير فردي (ترويسة + قراءات)",
+            "حسب المنطقة",
+            "تقرير فردي",
             "المفصولين والتسوية"
         });
         _repTypeSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
@@ -1047,7 +1083,7 @@ public sealed partial class MainActivity : Activity
         pslp.TopMargin = UiKit.Dp(this, 6);
         _repPickSubBtn.LayoutParameters = pslp;
         _repPickSubBtn.Visibility = ViewStates.Gone;
-        _repPickSubBtn.Click += (_, _) => OpenSearchableSubscriberPicker((sub) =>
+        _repPickSubBtn.Click += (_, _) => OpenSearchableSubscriberPage("اختر مشتركاً للتقرير الفردي", (sub) =>
         {
             _repSelectedSubId = sub.Id;
             _repSelectedSubLabel = Fmt($"{FmtN(sub.Id)} - {sub.Name}");
@@ -1060,22 +1096,29 @@ public sealed partial class MainActivity : Activity
         arlp.TopMargin = UiKit.Dp(this, 8);
         actionRow.LayoutParameters = arlp;
 
-        var runBtn = UiKit.StyledBtn(this, "📊 عرض التقرير", _theme.Primary, Color.White, 10, 12.5f);
+        var runBtn = UiKit.StyledBtn(this, "📊 عرض", _theme.Primary, Color.White, 10, 12f);
         runBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        runBtn.Click += (_, _) => RunAndDisplayReport();
+        runBtn.Click += (_, _) => RunAndDisplayReportAsync();
         actionRow.AddView(runBtn);
 
-        var pdfBtn = UiKit.StyledBtn(this, "📄 طباعة / مشاركة PDF", _theme.Success, Color.White, 10, 12.5f);
-        var pdfLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        pdfLp.RightMargin = UiKit.Dp(this, 8);
-        pdfBtn.LayoutParameters = pdfLp;
-        pdfBtn.Click += (_, _) => ExportCurrentReportPdf();
-        actionRow.AddView(pdfBtn);
+        var viewPdfBtn = UiKit.StyledBtn(this, "👁️ معاينة PDF", _theme.Success, Color.White, 10, 12f);
+        var vpLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.15f);
+        vpLp.RightMargin = UiKit.Dp(this, 6);
+        viewPdfBtn.LayoutParameters = vpLp;
+        viewPdfBtn.Click += (_, _) => ExportCurrentReportPdfAsync(viewDirectly: true);
+        actionRow.AddView(viewPdfBtn);
+
+        var shareBtn = UiKit.StyledBtn(this, "📤 مشاركة", _theme.CardAlt, _theme.Text, 10, 12f);
+        var shLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.9f);
+        shLp.RightMargin = UiKit.Dp(this, 6);
+        shareBtn.LayoutParameters = shLp;
+        shareBtn.Click += (_, _) => ShowReportShareMenu();
+        actionRow.AddView(shareBtn);
 
         filterCard.AddView(actionRow);
         root.AddView(filterCard);
 
-        _repHeaderCardTv = UiKit.Label(this, "اختر معايير التقرير ثم اضغط «عرض التقرير»", _theme.Text, 12f, true);
+        _repHeaderCardTv = UiKit.Label(this, "اختر معايير التقرير ثم اضغط «عرض»", _theme.Text, 12f, true);
         _repHeaderCardTv.Background = UiKit.RoundedBg(this, _theme.Card, 10, _theme.Border, 1);
         int hp = UiKit.Dp(this, 8);
         _repHeaderCardTv.SetPadding(hp, hp, hp, hp);
@@ -1140,7 +1183,7 @@ public sealed partial class MainActivity : Activity
 
     private void PopulateReportSelectors()
     {
-        var cycleLabels = new List<string> { Fmt($"الحالي ({_data.CycleMonth}/{_data.CycleYear})"), "جميع الشهور (بدون تكرار)" };
+        var cycleLabels = new List<string> { Fmt($"الحالي ({_data.CycleMonth}/{_data.CycleYear})"), "جميع الشهور" };
         _repCycleValues = new List<string> { "current", "all" };
         foreach (var a in _data.Archives)
         {
@@ -1204,7 +1247,7 @@ public sealed partial class MainActivity : Activity
         };
     }
 
-    private void RunAndDisplayReport()
+    private void RunAndDisplayReportAsync(Action? afterBuilt = null)
     {
         var req = BuildCurrentReportRequest();
         if (req.ReportType == "single" && req.SubscriberId <= 0)
@@ -1213,48 +1256,114 @@ public sealed partial class MainActivity : Activity
             return;
         }
 
-        _lastReport = _db.BuildReport(req);
-        RebuildReportTableHeader(_lastReport.ReportType);
-
-        if (_lastReport.Subscriber != null)
+        ShowBusy("جاري تجهيز التقرير...");
+        _ = Task.Run(() =>
         {
-            var s = _lastReport.Subscriber;
+            var rep = _db.BuildReport(req);
+            RunOnUiThread(() =>
+            {
+                HideBusy();
+                _lastReport = rep;
+                BindReportToUi(rep);
+                afterBuilt?.Invoke();
+            });
+        });
+    }
+
+    private void BindReportToUi(ReportResult rep)
+    {
+        RebuildReportTableHeader(rep.ReportType);
+
+        if (rep.Subscriber != null)
+        {
+            var s = rep.Subscriber;
             string curR = s.CurrentReading.HasValue ? FmtN(s.CurrentReading.Value) : "—";
             _repHeaderCardTv.Text = Fmt(
                 $"{s.Name} (رقم: {FmtN(s.SubscriberId)}) | المنطقة: {s.Village}\n" +
                 $"العداد: {s.MeterNo} | القراءة السابقة: {FmtN(s.PrevReading)} | الحالية: {curR}");
         }
-        else if (_lastReport.ReportType == "settlements")
+        else if (rep.ReportType == "settlements")
         {
             _repHeaderCardTv.Text = Fmt(
-                $"{_lastReport.Title} | الصافي بعد الخصم: {FmtN(_lastReport.NetBillAfterDeduction, true)}\n" +
-                $"نسبة التحصيل بعد الخصم: {ArabicUtils.FormatPercent(_lastReport.CollectionRateAfterDeduction, ArabicDigits)}");
+                $"{rep.Title} | الصافي بعد الخصم: {FmtN(rep.NetBillAfterDeduction, true)}\n" +
+                $"نسبة التحصيل بعد الخصم: {ArabicUtils.FormatPercent(rep.CollectionRateAfterDeduction, ArabicDigits)}");
         }
         else
         {
             _repHeaderCardTv.Text = Fmt(
-                $"{_lastReport.Title} | {_lastReport.PeriodText}" +
-                (string.IsNullOrEmpty(_lastReport.FixedHeaderSubtitle) ? "" : $"\n{_lastReport.FixedHeaderSubtitle}"));
+                $"{rep.Title} | {rep.PeriodText}" +
+                (string.IsNullOrEmpty(rep.FixedHeaderSubtitle) ? "" : $"\n{rep.FixedHeaderSubtitle}"));
         }
 
-        _repAdapter.UpdateData(_lastReport.Rows, _lastReport.ReportType, _theme, ArabicDigits);
+        _repAdapter.UpdateData(rep.Rows, rep.ReportType, _theme, ArabicDigits);
         _repFooterTotalTv.Text = Fmt(
-            $"الإجمالي ({FmtN(_lastReport.RowCount)}): المبلغ {FmtN(_lastReport.TotalBill, true)} | المحصل {FmtN(_lastReport.TotalCollected, true)} | الباقي {FmtN(_lastReport.TotalRemaining, true)} | الاستهلاك {FmtN(_lastReport.TotalUsage, true)}");
+            $"الإجمالي ({FmtN(rep.RowCount)}): المبلغ {FmtN(rep.TotalBill, true)} | المحصل {FmtN(rep.TotalCollected, true)} | الباقي {FmtN(rep.TotalRemaining, true)} | الاستهلاك {FmtN(rep.TotalUsage, true)}");
     }
 
-    private void ExportCurrentReportPdf()
+    private void ShowReportShareMenu()
     {
-        if (_lastReport == null) RunAndDisplayReport();
-        if (_lastReport == null) return;
-        try
+        var options = new[] { "📄 مشاركة ملف PDF", "💬 مشاركة ملخص نصي عبر واتساب", "👁️ فتح معاينة PDF على الهاتف" };
+        UiKit.DialogBuilder(this, _theme)
+            .SetTitle("خيارات التقرير")
+            .SetItems(options, (_, e) =>
+            {
+                if (e.Which == 0) ExportCurrentReportPdfAsync(viewDirectly: false);
+                else if (e.Which == 1) ShareReportTextSummary();
+                else if (e.Which == 2) ExportCurrentReportPdfAsync(viewDirectly: true);
+            })
+            .SetNegativeButton("إلغاء", (_, _) => { })
+            .Show();
+    }
+
+    private void ShareReportTextSummary()
+    {
+        if (_lastReport == null)
         {
-            string path = PdfReportGenerator.GenerateReportPdf(_db.ShareDir, _data.Settings.ProjectName, _lastReport, ArabicDigits);
-            ShareFile(path, "application/pdf", Fmt(_lastReport.Title), preferWhatsApp: false);
+            RunAndDisplayReportAsync(() => ShareReportTextSummary());
+            return;
         }
-        catch (Exception ex)
+        var r = _lastReport;
+        string summary = Fmt(
+            $"*{_data.Settings.ProjectName}*\n" +
+            $"📊 {r.Title} — {r.PeriodText}\n" +
+            $"• العدد: {FmtN(r.RowCount)}\n" +
+            $"• إجمالي المبلغ: {FmtN(r.TotalBill, true)} ريال\n" +
+            $"• المحصل: {FmtN(r.TotalCollected, true)} ريال\n" +
+            $"• الباقي: {FmtN(r.TotalRemaining, true)} ريال\n" +
+            $"• إجمالي الاستهلاك: {FmtN(r.TotalUsage, true)} وحدة");
+        SendMessageExternal("whatsapp", "", summary);
+    }
+
+    private void ExportCurrentReportPdfAsync(bool viewDirectly)
+    {
+        if (_lastReport == null)
         {
-            ShowToast("تعذر إنشاء PDF: " + ex.Message);
+            RunAndDisplayReportAsync(() => ExportCurrentReportPdfAsync(viewDirectly));
+            return;
         }
+        var rep = _lastReport;
+        ShowBusy("جاري إنشاء ملف PDF...");
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string path = PdfReportGenerator.GenerateReportPdf(_db.ShareDir, _data.Settings.ProjectName, rep, ArabicDigits);
+                RunOnUiThread(() =>
+                {
+                    HideBusy();
+                    if (viewDirectly) ViewPdfFile(path);
+                    else ShareFile(path, "application/pdf", Fmt(rep.Title), preferWhatsApp: false);
+                });
+            }
+            catch (Exception ex)
+            {
+                RunOnUiThread(() =>
+                {
+                    HideBusy();
+                    ShowToast("تعذر إنشاء PDF: " + ex.Message);
+                });
+            }
+        });
     }
 
     // ==================== TAB 4: SETTLEMENTS & DISCONNECTED ====================
@@ -1291,15 +1400,30 @@ public sealed partial class MainActivity : Activity
         addBtn.Click += (_, _) => OpenAddOrEditSettlementDialog(null);
         btnRow.AddView(addBtn);
 
-        var printBtn = UiKit.StyledBtn(this, "🖨️ طباعة تقريرهم PDF", _theme.Success, Color.White, 10, 12f);
+        var printBtn = UiKit.StyledBtn(this, "🖨️ تقريرهم PDF", _theme.Success, Color.White, 10, 12f);
         var plp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
         plp.RightMargin = UiKit.Dp(this, 8);
         printBtn.LayoutParameters = plp;
         printBtn.Click += (_, _) =>
         {
-            var rep = _db.BuildReport(new ReportRequest { ReportType = "settlements", SortMode = "id" });
-            string path = PdfReportGenerator.GenerateReportPdf(_db.ShareDir, _data.Settings.ProjectName, rep, ArabicDigits);
-            ShareFile(path, "application/pdf", "تقرير المفصولين والتسوية", preferWhatsApp: false);
+            ShowBusy("جاري إنشاء تقرير PDF...");
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var rep = _db.BuildReport(new ReportRequest { ReportType = "settlements", SortMode = "id" });
+                    string path = PdfReportGenerator.GenerateReportPdf(_db.ShareDir, _data.Settings.ProjectName, rep, ArabicDigits);
+                    RunOnUiThread(() =>
+                    {
+                        HideBusy();
+                        ViewPdfFile(path);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    RunOnUiThread(() => { HideBusy(); ShowToast("خطأ: " + ex.Message); });
+                }
+            });
         };
         btnRow.AddView(printBtn);
         kpiCard.AddView(btnRow);
@@ -1367,7 +1491,7 @@ public sealed partial class MainActivity : Activity
     {
         if (existing == null)
         {
-            OpenSearchableSubscriberPicker(sub => ShowSettlementEntryForm(new SettlementEntry
+            OpenSearchableSubscriberPage("اختر مشتركاً (مفصول / تسوية)", sub => ShowSettlementEntryForm(new SettlementEntry
             {
                 SubscriberId = sub.Id,
                 Name = sub.Name,
@@ -1421,8 +1545,7 @@ public sealed partial class MainActivity : Activity
                 entry.Kind = kindSp.SelectedItemPosition == 1 ? "تسوية" : "مفصول";
                 entry.Amount = amt;
                 entry.Note = noteEt.Text?.Trim() ?? "";
-                var res = _db.UpsertSettlement(entry);
-                ReloadDataAndRefreshCurrent(res.Message);
+                RunBackgroundTask("جاري الحفظ...", () => _db.UpsertSettlement(entry));
             })
             .SetNegativeButton("إلغاء", (_, _) => { });
 
@@ -1430,64 +1553,10 @@ public sealed partial class MainActivity : Activity
         {
             builder.SetNeutralButton("حذف من القائمة", (_, _) =>
             {
-                var res = _db.DeleteSettlement(entry.SubscriberId);
-                ReloadDataAndRefreshCurrent(res.Message);
+                RunBackgroundTask("جاري الحذف...", () => _db.DeleteSettlement(entry.SubscriberId));
             });
         }
         builder.Show();
-    }
-
-    // ==================== SEARCHABLE SUBSCRIBER PICKER ====================
-    private void OpenSearchableSubscriberPicker(Action<CollectingRow> onPicked)
-    {
-        var box = UiKit.DialogBox(this, _theme, 10);
-        var searchEt = UiKit.Input(this, _theme, "🔍 ابحث بالاسم أو رقم الاشتراك...");
-        box.AddView(searchEt);
-
-        var lv = new ListView(this)
-        {
-            DividerHeight = UiKit.Dp(this, 1),
-            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 320))
-        };
-        box.AddView(lv);
-
-        List<CollectingRow> filtered = _data.Collecting.ToList();
-        void Bind()
-        {
-            string q = (searchEt.Text ?? "").Trim();
-            if (string.IsNullOrEmpty(q))
-                filtered = _data.Collecting.ToList();
-            else
-                filtered = _data.Collecting
-                    .Select(s => (s, sc: ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q)))
-                    .Where(x => x.sc >= 0)
-                    .OrderByDescending(x => x.sc)
-                    .Select(x => x.s)
-                    .ToList();
-
-            var labels = filtered.Select(s => Fmt($"{FmtN(s.Id)} - {s.Name} ({s.Village})")).ToList();
-            lv.Adapter = UiKit.SimpleListAdapter(this, _theme, labels);
-        }
-
-        Bind();
-        searchEt.TextChanged += (_, _) => Bind();
-
-        var dlg = UiKit.DialogBuilder(this, _theme)
-            .SetTitle("اختر مشتركاً")
-            .SetView(box)
-            .SetNegativeButton("إلغاء", (_, _) => { })
-            .Create();
-
-        lv.ItemClick += (_, e) =>
-        {
-            if (e.Position >= 0 && e.Position < filtered.Count)
-            {
-                var chosen = filtered[e.Position];
-                dlg.Dismiss();
-                onPicked(chosen);
-            }
-        };
-        dlg.Show();
     }
 
     // ==================== EXTERNAL INTENTS & PERMISSIONS ====================
@@ -1506,9 +1575,11 @@ public sealed partial class MainActivity : Activity
         }
     }
 
-    private void LaunchContactPicker(int subscriberId)
+    private void LaunchContactPicker(int subscriberId, bool saveToMainDb, Action? afterLinked = null)
     {
         _pendingContactSubId = subscriberId;
+        _pendingContactSaveToMainDb = saveToMainDb;
+        _pendingContactCallback = afterLinked;
         try
         {
             var intent = new Intent(Intent.ActionPick, ContactsContract.CommonDataKinds.Phone.ContentUri);
@@ -1520,7 +1591,7 @@ public sealed partial class MainActivity : Activity
         }
     }
 
-    private async Task SyncContactsAsync()
+    private async Task SyncContactsAsync(Action? onFinishedUi = null)
     {
         if (CheckSelfPermission(Manifest.Permission.ReadContacts) != Permission.Granted)
         {
@@ -1534,17 +1605,36 @@ public sealed partial class MainActivity : Activity
             }
         }
 
-        ShowToast("جاري مطابقة جهات الاتصال محلياً...");
-        var stats = await Task.Run(() =>
+        ShowBusy("جاري فحص ومطابقة جهات الاتصال...");
+        try
         {
-            var contacts = ContactsHelper.ReadAllContacts(this);
-            return _db.ApplyContactLinks(contacts);
-        });
+            var stats = await Task.Run(() =>
+            {
+                var contacts = ContactsHelper.ReadAllContacts(this);
+                return _db.ApplyContactLinks(contacts);
+            });
+            var fresh = await Task.Run(() => _db.GetBootstrapData());
 
-        RunOnUiThread(() =>
+            RunOnUiThread(() =>
+            {
+                HideBusy();
+                _data = fresh;
+                RefreshHeader();
+                MarkAllDirty();
+                RefreshTabIfDirty(_currentTab);
+                ShowToast($"تم فحص {FmtN(stats.TotalPhoneContacts)} جهة: مطابق {FmtN(stats.MatchedByPhone)} | اقتراحات {FmtN(stats.SuggestedByName)}");
+                onFinishedUi?.Invoke();
+            });
+        }
+        catch (Exception ex)
         {
-            ReloadDataAndRefreshCurrent($"تم فحص {FmtN(stats.TotalPhoneContacts)} جهة: مطابق {FmtN(stats.MatchedByPhone)} | اقتراح {FmtN(stats.SuggestedByName)} (محلي فقط)");
-        });
+            BackupStorageHelper.AppendCrashLog(this, "SyncContactsAsync", ex);
+            RunOnUiThread(() =>
+            {
+                HideBusy();
+                ShowToast("تعذر فحص جهات الاتصال: " + ex.Message);
+            });
+        }
     }
 
     public override void OnRequestPermissionsResult(int requestCode, string[] permissions, [GeneratedEnum] Permission[] grantResults)
@@ -1566,8 +1656,7 @@ public sealed partial class MainActivity : Activity
         {
             bool archiveOnly = requestCode == ReqPickArchiveDb;
             var uri = data.Data;
-            ShowToast("جاري استيراد قاعدة البيانات...");
-            _ = Task.Run(() =>
+            RunBackgroundTask("جاري استيراد قاعدة البيانات...", () =>
             {
                 string tmp = System.IO.Path.Combine(CacheDir!.AbsolutePath, "import_temp.db");
                 try
@@ -1575,19 +1664,10 @@ public sealed partial class MainActivity : Activity
                     using (var input = ContentResolver!.OpenInputStream(uri))
                     using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write))
                     {
-                        if (input == null)
-                        {
-                            ShowToast("تعذر قراءة الملف المختار");
-                            return;
-                        }
+                        if (input == null) return (false, "تعذر قراءة الملف المختار");
                         input.CopyTo(output);
                     }
-                    var res = archiveOnly ? _db.ImportFileToArchive(tmp) : _db.RestoreMainDatabaseFromFile(tmp);
-                    RunOnUiThread(() => ReloadDataAndRefreshCurrent(res.Message));
-                }
-                catch (Exception ex)
-                {
-                    ShowToast("فشل استيراد القاعدة: " + ex.Message);
+                    return archiveOnly ? _db.ImportFileToArchive(tmp) : _db.RestoreMainDatabaseFromFile(tmp);
                 }
                 finally
                 {
@@ -1598,34 +1678,40 @@ public sealed partial class MainActivity : Activity
         else if (requestCode == ReqPickContact && _pendingContactSubId > 0)
         {
             int subId = _pendingContactSubId;
+            bool saveMain = _pendingContactSaveToMainDb;
+            var cb = _pendingContactCallback;
             _pendingContactSubId = 0;
+            _pendingContactCallback = null;
             var uri = data.Data;
-            _ = Task.Run(() =>
+
+            RunBackgroundTask("جاري ربط جهة الاتصال...", () =>
             {
-                try
+                var picked = ContactsHelper.ReadContactFromUri(this, uri);
+                if (string.IsNullOrEmpty(picked.Phone))
+                    return (false, "جهة الاتصال لا تحتوي على رقم هاتف");
+                string clean = ArabicUtils.NormalizePhoneLast9(picked.Phone);
+                return _db.UpdateSubscriberPhone(new UpdatePhoneRequest
                 {
-                    var picked = ContactsHelper.ReadContactFromUri(this, uri);
-                    if (string.IsNullOrEmpty(picked.Phone))
-                    {
-                        ShowToast("جهة الاتصال لا تحتوي على رقم هاتف");
-                        return;
-                    }
-                    string clean = ArabicUtils.NormalizePhoneLast9(picked.Phone);
-                    _db.UpdateSubscriberPhone(new UpdatePhoneRequest
-                    {
-                        Id = subId,
-                        Phone = string.IsNullOrEmpty(clean) ? picked.Phone : clean,
-                        ContactName = picked.Name,
-                        MatchType = "manual"
-                    });
-                    RunOnUiThread(() => ReloadDataAndRefreshCurrent($"تم ربط المشترك محلياً بـ {picked.Name}"));
-                }
-                catch (Exception ex)
-                {
-                    ShowToast("تعذر ربط جهة الاتصال: " + ex.Message);
-                }
-            });
+                    Id = subId,
+                    Phone = string.IsNullOrEmpty(clean) ? picked.Phone : clean,
+                    ContactName = picked.Name,
+                    MatchType = "manual",
+                    SaveToMainDb = saveMain
+                });
+            }, () => cb?.Invoke());
         }
+    }
+
+    private void SendTodaySummaryToSupervisors()
+    {
+        string rawPhones = (_data.Settings.SupervisorPhones ?? "").Trim();
+        string firstPhone = rawPhones.Split(new[] { ',', '،', ';', ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        string summary = Fmt(
+            $"*{_data.Settings.ProjectName}*\n" +
+            $"📅 ملخص تحصيل اليوم ({DateTime.Now:yyyy-MM-dd})\n" +
+            $"• المحصل اليوم: {FmtN(_data.TodayCollectedSum, true)} ريال ({FmtN(_data.TodayReceiptCount)} سند)\n" +
+            $"• إجمالي تحصيل الدورة ({_data.CycleMonth}/{_data.CycleYear}): {FmtN(_data.CollectedSum, true)} من أصل {FmtN(_data.ActiveBillSum, true)} ريال");
+        SendMessageExternal("whatsapp", firstPhone, summary);
     }
 
     private void SendMessageExternal(string channel, string phone, string text)
@@ -1659,6 +1745,22 @@ public sealed partial class MainActivity : Activity
         catch (Exception ex)
         {
             ShowToast("تعذر فتح التطبيق: " + ex.Message);
+        }
+    }
+
+    private void ViewPdfFile(string filePath)
+    {
+        try
+        {
+            var uri = FatoratyFileProvider.GetUriForSharedFile(System.IO.Path.GetFileName(filePath));
+            var intent = new Intent(Intent.ActionView);
+            intent.SetDataAndType(uri, "application/pdf");
+            intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.NoHistory);
+            StartActivity(Intent.CreateChooser(intent, "معاينة / طباعة ملف PDF"));
+        }
+        catch
+        {
+            ShareFile(filePath, "application/pdf", "تقرير فاتورتي PDF", preferWhatsApp: false);
         }
     }
 

@@ -20,12 +20,19 @@ public sealed class CollectingRow
     public string Note { get; set; } = "";
     public string LinkedContactName { get; set; } = "";
     public string LinkedContactPhone { get; set; } = "";
-    public string MatchType { get; set; } = "unlinked";
+    public string MatchType { get; set; } = "unlinked"; // exact_phone | manual | db_only | suggested_name | unlinked
+    public int MatchScore { get; set; } = 0; // 0..100
     public int PrevReading { get; set; }
     public int? CurrentReading { get; set; }
 
     public string NormName { get; set; } = "";
     public string IdStr { get; set; } = "";
+
+    public string EffectivePhone => !string.IsNullOrEmpty(LinkedContactPhone) ? LinkedContactPhone : Phone;
+    public bool IsSyncedToMainDb =>
+        !string.IsNullOrEmpty(EffectivePhone) &&
+        ArabicUtils.NormalizePhoneLast9(Phone) == ArabicUtils.NormalizePhoneLast9(EffectivePhone) &&
+        ArabicUtils.IsValidPhone(Phone);
 }
 
 public sealed class ReadingRow
@@ -43,10 +50,29 @@ public sealed class ReadingRow
     public int CustomOrder { get; set; }
     public string Note { get; set; } = "";
 
+    public List<int> HistoricalUsages { get; set; } = new();
+
     public string NormName { get; set; } = "";
     public string IdStr { get; set; } = "";
 
     public int Usage => CurrentReading.HasValue ? Math.Max(0, CurrentReading.Value - PrevReading) : 0;
+}
+
+public sealed class ConsumptionAnalysis
+{
+    public bool HasHistory { get; set; }
+    public bool IsUnusual { get; set; }
+    public double AverageUsage { get; set; }
+    public int MaxPrevUsage { get; set; }
+    public int AlertThreshold { get; set; }
+}
+
+public sealed class TodayReceiptItem
+{
+    public int SubscriberId { get; set; }
+    public string Name { get; set; } = "";
+    public int Amount { get; set; }
+    public string TimeText { get; set; } = "";
 }
 
 public sealed class SettlementEntry
@@ -66,7 +92,7 @@ public sealed class AppSettingsModel
     public string ViewMode { get; set; } = "table";
     public string SortMode { get; set; } = "custom";
     public string ProjectName { get; set; } = "مشروع المياه - فاتورتي";
-    public int HighConsumptionLimit { get; set; } = 80;
+    public int HighConsumptionLimit { get; set; } = 60;
     public string TplPaid { get; set; } = "شكراً لكم أخي {الاسم} (رقم: {رقم_المشترك}). تم سداد فاتورة المياه لدورة {الدورة} كاملة بمبلغ {المحصل} ريال. جزاكم الله خيراً.";
     public string TplPartial { get; set; } = "الأخ {الاسم} (رقم: {رقم_المشترك})، تم استلام مبلغ {المحصل} ريال من أصل {قيمة_الفاتورة} ريال لدورة {الدورة}، والمتبقي {المتبقي} ريال.";
     public string TplUnpaid { get; set; } = "تذكير ودي للأخ {الاسم} (رقم: {رقم_المشترك})، نأمل سداد فاتورة المياه لدورة {الدورة} بمبلغ {المتبقي} ريال. شاكرين تعاونكم.";
@@ -96,6 +122,8 @@ public sealed class BackupEntry
     public long SizeBytes { get; set; }
     public bool IsExternalDownload { get; set; }
     public string ExternalUriOrPath { get; set; } = "";
+    public bool IsLocalExtra { get; set; }
+    public string PreviewText { get; set; } = "";
 }
 
 public sealed class ContactMatchResult
@@ -119,6 +147,7 @@ public sealed class BootstrapPayload
     public long CollectedSum { get; set; }
     public long TodayCollectedSum { get; set; }
     public int TodayReceiptCount { get; set; }
+    public List<TodayReceiptItem> TodayReceipts { get; set; } = new();
     public List<string> Villages { get; set; } = new();
     public List<CollectingRow> Collecting { get; set; } = new();
     public List<ReadingRow> Readings { get; set; } = new();
@@ -226,6 +255,7 @@ public sealed class UpdatePhoneRequest
     public string Phone { get; set; } = "";
     public string ContactName { get; set; } = "";
     public string MatchType { get; set; } = "manual";
+    public bool SaveToMainDb { get; set; } = false;
 }
 
 public sealed class ArchiveActionRequest
