@@ -14,7 +14,7 @@ public sealed partial class MainActivity
     {
         _settingsScroll = new ScrollView(this)
         {
-            LayoutDirection = LayoutDirection.Rtl
+            LayoutDirection = Android.Views.LayoutDirection.Rtl
         };
         return _settingsScroll;
     }

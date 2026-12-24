@@ -213,7 +213,7 @@ public sealed partial class MainActivity : Activity
         // 2. Main Tab Container (5 persistent views toggled via Visibility)
         var contentFrame = new FrameLayout(this)
         {
-            LayoutDirection = LayoutDirection.Rtl,
+            LayoutDirection = Android.Views.LayoutDirection.Rtl,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
 
@@ -412,7 +412,7 @@ public sealed partial class MainActivity : Activity
         _colExtraFilterBox.AddView(amtRow);
         root.AddView(_colExtraFilterBox);
 
-        var vScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = LayoutDirection.Rtl };
+        var vScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = Android.Views.LayoutDirection.Rtl };
         var vlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         vlp.TopMargin = UiKit.Dp(this, 6);
         vScroll.LayoutParameters = vlp;
@@ -420,7 +420,7 @@ public sealed partial class MainActivity : Activity
         vScroll.AddView(_colVillagesRow);
         root.AddView(vScroll);
 
-        var sScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = LayoutDirection.Rtl };
+        var sScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = Android.Views.LayoutDirection.Rtl };
         var slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         slp.TopMargin = UiKit.Dp(this, 6);
         slp.BottomMargin = UiKit.Dp(this, 6);
@@ -753,7 +753,7 @@ public sealed partial class MainActivity : Activity
         topRow.AddView(_readSortSpinner);
         root.AddView(topRow);
 
-        var vScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = LayoutDirection.Rtl };
+        var vScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = Android.Views.LayoutDirection.Rtl };
         var vlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         vlp.TopMargin = UiKit.Dp(this, 6);
         vScroll.LayoutParameters = vlp;
@@ -761,7 +761,7 @@ public sealed partial class MainActivity : Activity
         vScroll.AddView(_readVillagesRow);
         root.AddView(vScroll);
 
-        var stScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = LayoutDirection.Rtl };
+        var stScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false, LayoutDirection = Android.Views.LayoutDirection.Rtl };
         var stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         stlp.TopMargin = UiKit.Dp(this, 6);
         stlp.BottomMargin = UiKit.Dp(this, 6);
