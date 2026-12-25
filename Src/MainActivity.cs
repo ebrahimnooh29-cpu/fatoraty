@@ -37,26 +37,22 @@ public sealed partial class MainActivity : Activity
     private Java.Lang.Runnable? _colSearchDebounce;
     private Java.Lang.Runnable? _readSearchDebounce;
 
-    // Tab management with dirty flags
     private int _currentTab = 0;
     private readonly bool[] _dirtyTabs = { true, true, true, true, true };
     private readonly View[] _tabViews = new View[5];
     private readonly LinearLayout[] _navBtns = new LinearLayout[5];
     private readonly TextView[] _navLabels = new TextView[5];
 
-    // Root shell, subpage host & busy overlay
     private LinearLayout _mainShell = null!;
     private FrameLayout _subPageHost = null!;
     private readonly Stack<View> _subPageStack = new();
     private LinearLayout _busyOverlay = null!;
     private TextView _busyLabel = null!;
 
-    // Header elements (Edit status indicator is READ-ONLY, NO dark mode button here)
     private TextView _hdrTitle = null!;
     private TextView _hdrSubtitle = null!;
     private TextView _editStatusBadge = null!;
 
-    // Collecting Tab state & views
     private string _colVillage = "الكل";
     private string _colStatus = "active";
     private string _colSort = "custom";
@@ -73,7 +69,6 @@ public sealed partial class MainActivity : Activity
     private ListView _colListView = null!;
     private CollectingAdapter? _colAdapter;
 
-    // Readings Tab state & views
     private string _readVillage = "الكل";
     private string _readStatus = "active";
     private string _readSort = "custom";
@@ -85,7 +80,6 @@ public sealed partial class MainActivity : Activity
     private ListView _readListView = null!;
     private ReadingAdapter? _readAdapter;
 
-    // Reports Tab state & views
     private Spinner _repTypeSpinner = null!;
     private Spinner _repCycleSpinner = null!;
     private Spinner _repVillageSpinner = null!;
@@ -101,7 +95,6 @@ public sealed partial class MainActivity : Activity
     private TextView _repFooterTotalTv = null!;
     private ReportResult? _lastReport;
 
-    // Settlements Tab views
     private TextView _setKpiActiveTv = null!;
     private TextView _setKpiDeductTv = null!;
     private TextView _setKpiNetTv = null!;
@@ -109,10 +102,8 @@ public sealed partial class MainActivity : Activity
     private ListView _setListView = null!;
     private SettlementAdapter _setAdapter = null!;
 
-    // Settings Tab container
     private ScrollView _settingsScroll = null!;
 
-    // Async helpers
     private int _pendingContactSubId = 0;
     private bool _pendingContactSaveToMainDb = false;
     private Action? _pendingContactCallback;
@@ -168,14 +159,87 @@ public sealed partial class MainActivity : Activity
         SwitchTab(prevTab);
     }
 
-    private void ReloadDataAndRefreshCurrent(string? toastMsg = null)
+    private void ApplyFastScrollPreference()
     {
-        _data = _db.GetBootstrapData();
-        RefreshHeader();
-        MarkAllDirty();
-        RefreshTabIfDirty(_currentTab);
-        if (!string.IsNullOrEmpty(toastMsg))
-            ShowToast(toastMsg);
+        bool enabled = _data.Settings.EnableFastScroll;
+        if (_colListView != null) _colListView.FastScrollEnabled = enabled;
+        if (_readListView != null) _readListView.FastScrollEnabled = enabled;
+        if (_repListView != null) _repListView.FastScrollEnabled = enabled;
+        if (_setListView != null) _setListView.FastScrollEnabled = enabled;
+    }
+
+    private static (int Index, int Top) CaptureScrollPos(ListView? lv)
+    {
+        if (lv == null) return (0, 0);
+        int idx = lv.FirstVisiblePosition;
+        var firstChild = lv.GetChildAt(0);
+        int top = firstChild != null ? firstChild.Top - lv.PaddingTop : 0;
+        return (idx, top);
+    }
+
+    private static void RestoreScrollPos(ListView? lv, (int Index, int Top) pos)
+    {
+        if (lv == null || pos.Index < 0) return;
+        lv.SetSelectionFromTop(pos.Index, pos.Top);
+    }
+
+    private void ApplyPaymentInMemory(int subId, int addedAmount, int newTotalPaid, int newRemaining, string timestamp, string? note, string toastMsg)
+    {
+        var colPos = CaptureScrollPos(_colListView);
+        var sub = _data.Collecting.FirstOrDefault(x => x.Id == subId);
+        if (sub != null)
+        {
+            int deltaPaid = newTotalPaid - sub.Paid;
+            sub.Paid = newTotalPaid;
+            sub.HasPayment = newTotalPaid > 0;
+            sub.Remaining = newRemaining;
+            sub.Date = timestamp;
+            if (note != null) sub.Note = note;
+            _data.CollectedSum += deltaPaid;
+            _data.TodayCollectedSum += addedAmount;
+            _data.TodayReceiptCount++;
+            _data.TodayReceipts.Insert(0, new TodayReceiptItem
+            {
+                SubscriberId = sub.Id,
+                Name = sub.Name,
+                Amount = addedAmount,
+                TimeText = ArabicUtils.ExtractTimePart(timestamp)
+            });
+
+            var rSub = _data.Readings.FirstOrDefault(x => x.Id == subId);
+            if (rSub != null && note != null) rSub.Note = note;
+            var setEntry = _data.Settlements.FirstOrDefault(x => x.SubscriberId == subId);
+            if (setEntry != null) setEntry.Amount = Math.Max(0, newRemaining);
+        }
+
+        for (int i = 1; i < _dirtyTabs.Length; i++) _dirtyTabs[i] = true;
+        RenderCollectingList(preserveScroll: true);
+        RestoreScrollPos(_colListView, colPos);
+        ShowToast(toastMsg);
+    }
+
+    private void ApplyReadingInMemory(int subId, int newCurrentReading, string? note, string toastMsg)
+    {
+        var readPos = CaptureScrollPos(_readListView);
+        var sub = _data.Readings.FirstOrDefault(x => x.Id == subId);
+        if (sub != null)
+        {
+            sub.CurrentReading = newCurrentReading;
+            if (note != null) sub.Note = note;
+        }
+        var col = _data.Collecting.FirstOrDefault(x => x.Id == subId);
+        if (col != null)
+        {
+            col.CurrentReading = newCurrentReading;
+            if (note != null) col.Note = note;
+        }
+
+        _dirtyTabs[0] = true;
+        _dirtyTabs[2] = true;
+        RebuildReadingChips();
+        RenderReadingList(preserveScroll: true);
+        RestoreScrollPos(_readListView, readPos);
+        ShowToast(toastMsg);
     }
 
     private void RunBackgroundTask(string busyMsg, Func<(bool Ok, string Message)> work, Action? onSuccessUi = null)
@@ -205,6 +269,50 @@ public sealed partial class MainActivity : Activity
                 HideBusy();
                 if (fresh != null)
                 {
+                    var colPos = CaptureScrollPos(_colListView);
+                    var readPos = CaptureScrollPos(_readListView);
+                    _data = fresh;
+                    RefreshHeader();
+                    MarkAllDirty();
+                    RefreshTabIfDirty(_currentTab);
+                    if (_currentTab == 0) RestoreScrollPos(_colListView, colPos);
+                    else if (_currentTab == 1) RestoreScrollPos(_readListView, readPos);
+                }
+                if (!string.IsNullOrEmpty(res.Message))
+                    ShowToast(res.Message);
+                if (res.Ok)
+                    onSuccessUi?.Invoke();
+            });
+        });
+    }
+
+    private void RunRestoreMainDbTask(string busyMsg, Func<RestoreDbResult> work, Action? onSuccessUi = null)
+    {
+        ShowBusy(busyMsg);
+        _ = Task.Run(() =>
+        {
+            RestoreDbResult res;
+            try
+            {
+                res = work();
+            }
+            catch (Exception ex)
+            {
+                BackupStorageHelper.AppendCrashLog(this, "RestoreMainDbTask", ex);
+                res = new RestoreDbResult { Ok = false, Message = "حدث خطأ غير متوقع: " + ex.Message };
+            }
+
+            BootstrapPayload? fresh = null;
+            if (res.Ok)
+            {
+                try { fresh = _db.GetBootstrapData(); } catch { }
+            }
+
+            RunOnUiThread(() =>
+            {
+                HideBusy();
+                if (fresh != null)
+                {
                     _data = fresh;
                     RefreshHeader();
                     MarkAllDirty();
@@ -213,9 +321,32 @@ public sealed partial class MainActivity : Activity
                 if (!string.IsNullOrEmpty(res.Message))
                     ShowToast(res.Message);
                 if (res.Ok)
+                {
                     onSuccessUi?.Invoke();
+                    if (res.ReadingConflicts.Count > 0)
+                        ShowReadingConflictsDialog(res.ReadingConflicts);
+                }
             });
         });
+    }
+
+    private void ShowReadingConflictsDialog(List<ReadingConflictItem> conflicts)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine(Fmt($"تم رصد اختلاف بين القراءة السابقة الواردة في القاعدة الجديدة وآخر قراءة محفوظة محلياً لدى {FmtN(conflicts.Count)} مشترك (تم أخذ نسخة احتياطية تلقائية قبل الاستيراد):"));
+        sb.AppendLine();
+        foreach (var c in conflicts.Take(25))
+        {
+            sb.AppendLine(Fmt($"• {c.Name} ({FmtN(c.SubscriberId)}): محلي {FmtN(c.LocalEnteredReading)} ≠ وارد {FmtN(c.IncomingPrevReading)}"));
+        }
+        if (conflicts.Count > 25)
+            sb.AppendLine(Fmt($"... و {FmtN(conflicts.Count - 25)} مشتركين آخرين."));
+
+        UiKit.DialogBuilder(this, _theme)
+            .SetTitle("⚠️ تنبيه تعارض قراءات عند الاستيراد")
+            .SetMessage(sb.ToString())
+            .SetPositiveButton("حسناً", (_, _) => { })
+            .Show();
     }
 
     private void ShowBusy(string message)
@@ -249,7 +380,6 @@ public sealed partial class MainActivity : Activity
         });
     }
 
-    // ==================== FULL-SCREEN SUB-PAGE NAVIGATION ====================
     private void OpenSubPage(View pageView, bool replaceTop = false)
     {
         UiKit.HideKeyboard(this);
@@ -288,7 +418,11 @@ public sealed partial class MainActivity : Activity
         {
             _subPageHost.Visibility = ViewStates.Gone;
             _mainShell.Visibility = ViewStates.Visible;
+            var colPos = CaptureScrollPos(_colListView);
+            var readPos = CaptureScrollPos(_readListView);
             RefreshTabIfDirty(_currentTab);
+            if (_currentTab == 0) RestoreScrollPos(_colListView, colPos);
+            else if (_currentTab == 1) RestoreScrollPos(_readListView, readPos);
         }
     }
 
@@ -297,14 +431,14 @@ public sealed partial class MainActivity : Activity
         var page = UiKit.VBox(this);
         page.SetBackgroundColor(_theme.Bg);
 
-        // Top Bar with Back Arrow
         var topBar = UiKit.HBox(this);
         topBar.Background = UiKit.GradientBg(this, _theme.Primary, _theme.PrimaryDark);
         int hp = UiKit.Dp(this, 10), vp = UiKit.Dp(this, 10);
         topBar.SetPadding(hp, vp, hp, vp);
         topBar.SetGravity(GravityFlags.CenterVertical);
 
-        var backBtn = UiKit.StyledBtn(this, "→ رجوع", Color.Argb(55, 255, 255, 255), Color.White, 10, 12.5f);
+        var backBtn = UiKit.StyledBtn(this, "→ رجوع", Color.Argb(90, 15, 23, 42), Color.White, 10, 12.5f);
+        backBtn.Background = UiKit.RoundedBg(this, Color.Argb(90, 15, 23, 42), 10, Color.Argb(140, 255, 255, 255), 1);
         var blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
         blp.LeftMargin = UiKit.Dp(this, 10);
         backBtn.LayoutParameters = blp;
@@ -323,12 +457,10 @@ public sealed partial class MainActivity : Activity
         topBar.AddView(titleCol);
         page.AddView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        // Main body container (weight=1 so footer stays anchored above keyboard!)
         bodyContainer = UiKit.VBox(this, 10);
         bodyContainer.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f);
         page.AddView(bodyContainer);
 
-        // Fixed Footer Action Bar
         var div = new View(this) { LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 1)) };
         div.SetBackgroundColor(_theme.Border);
         page.AddView(div);
@@ -383,7 +515,6 @@ public sealed partial class MainActivity : Activity
         _mainShell.SetBackgroundColor(_theme.Bg);
         _mainShell.LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
 
-        // 1. Top Header Bar (Title + Cycle + READ-ONLY Edit Status Badge; NO dark mode toggle)
         var header = UiKit.HBox(this);
         header.Background = UiKit.GradientBg(this, _theme.Primary, _theme.PrimaryDark);
         int hp = UiKit.Dp(this, 12), vp = UiKit.Dp(this, 10);
@@ -410,7 +541,6 @@ public sealed partial class MainActivity : Activity
 
         _mainShell.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        // 2. Main Tab Container
         var contentFrame = new FrameLayout(this)
         {
             LayoutDirection = Android.Views.LayoutDirection.Rtl,
@@ -431,7 +561,6 @@ public sealed partial class MainActivity : Activity
 
         _mainShell.AddView(contentFrame);
 
-        // 3. Bottom Navigation Bar (5 Tabs)
         var divider = new View(this) { LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 1)) };
         divider.SetBackgroundColor(_theme.Border);
         _mainShell.AddView(divider);
@@ -472,7 +601,6 @@ public sealed partial class MainActivity : Activity
         _mainShell.AddView(navBar);
         outerFrame.AddView(_mainShell);
 
-        // 4. Full-Screen SubPage Host
         _subPageHost = new FrameLayout(this)
         {
             LayoutDirection = Android.Views.LayoutDirection.Rtl,
@@ -481,7 +609,6 @@ public sealed partial class MainActivity : Activity
         };
         outerFrame.AddView(_subPageHost);
 
-        // 5. Non-blocking Busy Loading Overlay
         _busyOverlay = UiKit.VBox(this);
         _busyOverlay.SetGravity(GravityFlags.Center);
         _busyOverlay.SetBackgroundColor(Color.Argb(180, 2, 6, 23));
@@ -503,6 +630,7 @@ public sealed partial class MainActivity : Activity
         outerFrame.AddView(_busyOverlay);
 
         SetContentView(outerFrame);
+        ApplyFastScrollPreference();
     }
 
     private void RefreshHeader()
@@ -592,7 +720,7 @@ public sealed partial class MainActivity : Activity
 
         _colSearch = UiKit.Input(this, _theme, "🔍 بحث بالاسم أو رقم الاشتراك...");
         _colSearch.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        _colSearch.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, RenderCollectingList);
+        _colSearch.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, () => RenderCollectingList());
         topRow.AddView(_colSearch);
 
         var filterToggle = UiKit.StyledBtn(this, "⚙️ فرز", _theme.Card, _theme.Text, 10, 11.5f);
@@ -609,6 +737,7 @@ public sealed partial class MainActivity : Activity
         _colExtraFilterBox = UiKit.Card(this, _theme, 8, 6);
         _colExtraFilterBox.Visibility = ViewStates.Gone;
 
+        int spH = UiKit.Dp(this, 44);
         var sortRow = UiKit.HBox(this);
         sortRow.SetGravity(GravityFlags.CenterVertical);
         sortRow.AddView(UiKit.Label(this, "الفرز: ", _theme.Muted, 12f, true));
@@ -616,7 +745,7 @@ public sealed partial class MainActivity : Activity
         {
             "الترتيب اليدوي", "رقم الاشتراك", "الاسم (أبجدي)", "المتبقي (الأعلى)", "المحصل (الأعلى)", "الفاتورة (الأعلى)"
         });
-        _colSortSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        _colSortSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, spH, 1f);
         _colSortSpinner.ItemSelected += (_, e) =>
         {
             _colSort = e.Position switch { 1 => "id", 2 => "name", 3 => "remaining_desc", 4 => "paid_desc", 5 => "bill_desc", _ => "custom" };
@@ -632,19 +761,19 @@ public sealed partial class MainActivity : Activity
         amtRow.LayoutParameters = alp;
 
         _colAmtFieldSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "المتبقي", "الفاتورة", "المحصل" });
-        _colAmtFieldSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.1f);
+        _colAmtFieldSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, spH, 1.1f);
         _colAmtFieldSpinner.ItemSelected += (_, _) => RenderCollectingList();
 
         _colAmtOpSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "≥", "≤" });
-        var olp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.7f);
+        var olp = new LinearLayout.LayoutParams(0, spH, 0.7f);
         olp.RightMargin = UiKit.Dp(this, 4);
         olp.LeftMargin = UiKit.Dp(this, 4);
         _colAmtOpSpinner.LayoutParameters = olp;
         _colAmtOpSpinner.ItemSelected += (_, _) => RenderCollectingList();
 
         _colAmtVal = UiKit.Input(this, _theme, "المبلغ...", InputTypes.ClassNumber);
-        _colAmtVal.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.2f);
-        _colAmtVal.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, RenderCollectingList);
+        _colAmtVal.LayoutParameters = new LinearLayout.LayoutParams(0, spH, 1.2f);
+        _colAmtVal.TextChanged += (_, _) => ScheduleDebounced(ref _colSearchDebounce, () => RenderCollectingList());
 
         amtRow.AddView(_colAmtFieldSpinner);
         amtRow.AddView(_colAmtOpSpinner);
@@ -669,7 +798,6 @@ public sealed partial class MainActivity : Activity
         sScroll.AddView(_colStatusRow);
         root.AddView(sScroll);
 
-        // Today Collection Strip
         _colTodayTv = UiKit.Label(this, "", _theme.Success, 12f, true, GravityFlags.Center);
         _colTodayTv.Background = UiKit.RoundedBg(this, Color.Argb(30, 16, 185, 129), 9, _theme.Success, 1);
         int tpv = UiKit.Dp(this, 6), tph = UiKit.Dp(this, 8);
@@ -703,7 +831,7 @@ public sealed partial class MainActivity : Activity
         _colListView = new ListView(this)
         {
             DividerHeight = UiKit.Dp(this, 1),
-            FastScrollEnabled = true,
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         _colAdapter = new CollectingAdapter(this, _theme, ArabicDigits);
@@ -825,9 +953,10 @@ public sealed partial class MainActivity : Activity
         };
     }
 
-    private void RenderCollectingList()
+    private void RenderCollectingList(bool preserveScroll = false)
     {
         if (_colAdapter == null) return;
+        var pos = preserveScroll ? CaptureScrollPos(_colListView) : (0, 0);
 
         _colTodayTv.Text = Fmt($"📅 تحصيل اليوم: {FmtN(_data.TodayCollectedSum, true)} ريال ({FmtN(_data.TodayReceiptCount)} سند)  •  اضغط لعرض السجل ◀");
 
@@ -845,6 +974,7 @@ public sealed partial class MainActivity : Activity
         _colSummaryTv.Text = Fmt($"مجموع ما تم تحصيله {FmtN(paidSum, true)} من أصل {FmtN(billSum, true)}{suffix}");
 
         _colAdapter.UpdateData(list, _theme, ArabicDigits);
+        if (preserveScroll) RestoreScrollPos(_colListView, pos);
     }
 
     // ==================== TAB 2: READINGS ====================
@@ -856,11 +986,11 @@ public sealed partial class MainActivity : Activity
         topRow.SetGravity(GravityFlags.CenterVertical);
         _readSearch = UiKit.Input(this, _theme, "🔍 بحث بالاسم أو رقم الاشتراك...");
         _readSearch.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        _readSearch.TextChanged += (_, _) => ScheduleDebounced(ref _readSearchDebounce, RenderReadingList);
+        _readSearch.TextChanged += (_, _) => ScheduleDebounced(ref _readSearchDebounce, () => RenderReadingList());
         topRow.AddView(_readSearch);
 
         _readSortSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "يدوي", "الرقم", "الاسم", "الاستهلاك" });
-        var slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+        var slp = new LinearLayout.LayoutParams(UiKit.Dp(this, 108), UiKit.Dp(this, 44));
         slp.RightMargin = UiKit.Dp(this, 6);
         _readSortSpinner.LayoutParameters = slp;
         _readSortSpinner.ItemSelected += (_, e) =>
@@ -911,7 +1041,7 @@ public sealed partial class MainActivity : Activity
         _readListView = new ListView(this)
         {
             DividerHeight = UiKit.Dp(this, 1),
-            FastScrollEnabled = true,
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         _readAdapter = new ReadingAdapter(this, _theme, ArabicDigits, _data.Settings.HighConsumptionLimit);
@@ -1016,14 +1146,16 @@ public sealed partial class MainActivity : Activity
         };
     }
 
-    private void RenderReadingList()
+    private void RenderReadingList(bool preserveScroll = false)
     {
         if (_readAdapter == null) return;
+        var pos = preserveScroll ? CaptureScrollPos(_readListView) : (0, 0);
         var list = ComputeFilteredReadingList();
         int readDone = list.Count(r => r.CurrentReading.HasValue);
         long usageSum = list.Sum(r => (long)r.Usage);
         _readSummaryTv.Text = Fmt($"تمت قراءة {FmtN(readDone)} من أصل {FmtN(list.Count)} | إجمالي الاستهلاك: {FmtN(usageSum, true)}");
         _readAdapter.UpdateData(list, _theme, ArabicDigits, _data.Settings.HighConsumptionLimit);
+        if (preserveScroll) RestoreScrollPos(_readListView, pos);
     }
 
     // ==================== TAB 3: REPORTS ====================
@@ -1032,8 +1164,12 @@ public sealed partial class MainActivity : Activity
         var root = UiKit.VBox(this, 8);
 
         var filterCard = UiKit.Card(this, _theme, 8, 6);
+        int spH = UiKit.Dp(this, 44);
 
         var row1 = UiKit.HBox(this);
+        row1.SetGravity(GravityFlags.CenterVertical);
+        row1.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, spH);
+
         _repTypeSpinner = UiKit.StyledSpinner(this, _theme, new List<string>
         {
             "شامل (الكل)",
@@ -1044,7 +1180,7 @@ public sealed partial class MainActivity : Activity
             "تقرير فردي",
             "المفصولين والتسوية"
         });
-        _repTypeSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        _repTypeSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, spH, 1f);
         _repTypeSpinner.ItemSelected += (_, e) =>
         {
             if (_repPickSubBtn != null)
@@ -1053,34 +1189,35 @@ public sealed partial class MainActivity : Activity
         row1.AddView(_repTypeSpinner);
 
         _repCycleSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "الدورة الحالية" });
-        var clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        clp.RightMargin = UiKit.Dp(this, 6);
+        var clp = new LinearLayout.LayoutParams(0, spH, 1f);
+        clp.RightMargin = UiKit.Dp(this, 8);
         _repCycleSpinner.LayoutParameters = clp;
         row1.AddView(_repCycleSpinner);
         filterCard.AddView(row1);
 
         var row2 = UiKit.HBox(this);
-        var r2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        r2lp.TopMargin = UiKit.Dp(this, 6);
+        row2.SetGravity(GravityFlags.CenterVertical);
+        var r2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, spH);
+        r2lp.TopMargin = UiKit.Dp(this, 8);
         row2.LayoutParameters = r2lp;
 
         _repVillageSpinner = UiKit.StyledSpinner(this, _theme, new List<string> { "الكل" });
-        _repVillageSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        _repVillageSpinner.LayoutParameters = new LinearLayout.LayoutParams(0, spH, 1f);
         row2.AddView(_repVillageSpinner);
 
         _repSortSpinner = UiKit.StyledSpinner(this, _theme, new List<string>
         {
             "فرز: يدوي", "فرز: الرقم", "فرز: الاسم", "فرز: الباقي", "فرز: المحصل", "فرز: الفاتورة", "فرز: الاستهلاك"
         });
-        var rslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        rslp.RightMargin = UiKit.Dp(this, 6);
+        var rslp = new LinearLayout.LayoutParams(0, spH, 1f);
+        rslp.RightMargin = UiKit.Dp(this, 8);
         _repSortSpinner.LayoutParameters = rslp;
         row2.AddView(_repSortSpinner);
         filterCard.AddView(row2);
 
         _repPickSubBtn = UiKit.StyledBtn(this, "🔍 اختر مشتركاً للتقرير الفردي...", _theme.CardAlt, _theme.Text, 8, 12f);
         var pslp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        pslp.TopMargin = UiKit.Dp(this, 6);
+        pslp.TopMargin = UiKit.Dp(this, 8);
         _repPickSubBtn.LayoutParameters = pslp;
         _repPickSubBtn.Visibility = ViewStates.Gone;
         _repPickSubBtn.Click += (_, _) => OpenSearchableSubscriberPage("اختر مشتركاً للتقرير الفردي", (sub) =>
@@ -1137,6 +1274,7 @@ public sealed partial class MainActivity : Activity
         _repListView = new ListView(this)
         {
             DividerHeight = UiKit.Dp(this, 1),
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         _repAdapter = new ReportRowAdapter(this, _theme, ArabicDigits);
@@ -1157,24 +1295,24 @@ public sealed partial class MainActivity : Activity
         _repTableHeadRow.RemoveAllViews();
         if (type == "single")
         {
-            _repTableHeadRow.AddView(MakeHeadCell("الدورة", 1.0f));
-            _repTableHeadRow.AddView(MakeHeadCell("القراءة/الاستهلاك", 2.5f));
+            _repTableHeadRow.AddView(MakeHeadCell("الدورة", 1.05f));
+            _repTableHeadRow.AddView(MakeHeadCell("القراءة / الاستهلاك", 2.45f));
             _repTableHeadRow.AddView(MakeHeadCell("المبلغ", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("المحصل", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("الباقي", 1.1f));
         }
         else if (type == "settlements")
         {
-            _repTableHeadRow.AddView(MakeHeadCell("الرقم", 1.0f));
-            _repTableHeadRow.AddView(MakeHeadCell("الاسم", 2.5f));
+            _repTableHeadRow.AddView(MakeHeadCell("الرقم", 1.05f));
+            _repTableHeadRow.AddView(MakeHeadCell("الاسم", 2.45f));
             _repTableHeadRow.AddView(MakeHeadCell("المنطقة", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("النوع", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("المبلغ", 1.1f));
         }
         else
         {
-            _repTableHeadRow.AddView(MakeHeadCell("الرقم", 1.0f));
-            _repTableHeadRow.AddView(MakeHeadCell("الاسم (استهلاك)", 2.5f));
+            _repTableHeadRow.AddView(MakeHeadCell("الرقم", 1.05f));
+            _repTableHeadRow.AddView(MakeHeadCell("الاسم (استهلاك)", 2.45f));
             _repTableHeadRow.AddView(MakeHeadCell("المبلغ", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("المحصل", 1.1f));
             _repTableHeadRow.AddView(MakeHeadCell("الباقي", 1.1f));
@@ -1185,7 +1323,12 @@ public sealed partial class MainActivity : Activity
     {
         var cycleLabels = new List<string> { Fmt($"الحالي ({_data.CycleMonth}/{_data.CycleYear})"), "جميع الشهور" };
         _repCycleValues = new List<string> { "current", "all" };
-        foreach (var a in _data.Archives)
+
+        var sortedArchives = _data.Archives
+            .OrderByDescending(a => ArabicUtils.CycleSortKey(a.Year, a.Month))
+            .ToList();
+
+        foreach (var a in sortedArchives)
         {
             string key = $"{a.Year}|{a.Month}";
             if (_repCycleValues.Contains(key)) continue;
@@ -1285,8 +1428,8 @@ public sealed partial class MainActivity : Activity
         else if (rep.ReportType == "settlements")
         {
             _repHeaderCardTv.Text = Fmt(
-                $"{rep.Title} | الصافي بعد الخصم: {FmtN(rep.NetBillAfterDeduction, true)}\n" +
-                $"نسبة التحصيل بعد الخصم: {ArabicUtils.FormatPercent(rep.CollectionRateAfterDeduction, ArabicDigits)}");
+                $"{rep.Title} | {rep.PeriodText}\n" +
+                $"الصافي بعد الخصم: {FmtN(rep.NetBillAfterDeduction, true)} | نسبة التحصيل: {ArabicUtils.FormatPercent(rep.CollectionRateAfterDeduction, ArabicDigits)}");
         }
         else
         {
@@ -1372,7 +1515,7 @@ public sealed partial class MainActivity : Activity
         var root = UiKit.VBox(this, 8);
 
         var kpiCard = UiKit.Card(this, _theme, 10, 8);
-        kpiCard.AddView(UiKit.Label(this, "ملخص المفصولين والتسوية ونسبة التحصيل بعد الخصم", _theme.Text, 13.5f, true));
+        kpiCard.AddView(UiKit.Label(this, "ملخص المفصولين والتسوية (تتجدد مبالغهم تلقائياً مع فاتورة كل شهر)", _theme.Text, 12.8f, true));
 
         var r1 = UiKit.HBox(this);
         var r1lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
@@ -1411,7 +1554,7 @@ public sealed partial class MainActivity : Activity
             {
                 try
                 {
-                    var rep = _db.BuildReport(new ReportRequest { ReportType = "settlements", SortMode = "id" });
+                    var rep = _db.BuildReport(new ReportRequest { ReportType = "settlements", SelectedCycle = "current", SortMode = "id" });
                     string path = PdfReportGenerator.GenerateReportPdf(_db.ShareDir, _data.Settings.ProjectName, rep, ArabicDigits);
                     RunOnUiThread(() =>
                     {
@@ -1442,6 +1585,7 @@ public sealed partial class MainActivity : Activity
         _setListView = new ListView(this)
         {
             DividerHeight = UiKit.Dp(this, 1),
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         _setAdapter = new SettlementAdapter(this, _theme, ArabicDigits);
@@ -1497,7 +1641,7 @@ public sealed partial class MainActivity : Activity
                 Name = sub.Name,
                 Village = sub.Village,
                 Kind = "مفصول",
-                Amount = sub.Remaining > 0 ? sub.Remaining : sub.Bill,
+                Amount = sub.Paid > 0 ? Math.Max(0, sub.Remaining) : Math.Max(0, sub.Remaining > 0 ? sub.Remaining : sub.Bill),
                 Note = ""
             }, isEdit: false));
         }
@@ -1512,22 +1656,23 @@ public sealed partial class MainActivity : Activity
         var box = UiKit.DialogBox(this, _theme);
         box.AddView(UiKit.Label(this, Fmt($"{entry.Name} (رقم: {FmtN(entry.SubscriberId)}) - {entry.Village}"), _theme.Text, 13.5f, true));
 
+        var amtInfo = UiKit.Label(this,
+            Fmt($"المبلغ الحالي في الفاتورة: {FmtN(entry.Amount, true)} ريال (يتحدث تلقائياً مع كل شهر من نسخة المسؤول)"),
+            _theme.Success, 12f, true);
+        var ailp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        ailp.TopMargin = UiKit.Dp(this, 6);
+        amtInfo.LayoutParameters = ailp;
+        box.AddView(amtInfo);
+
         var kindSp = UiKit.StyledSpinner(this, _theme, new List<string> { "مفصول", "تسوية" });
         kindSp.SetSelection(entry.Kind == "تسوية" ? 1 : 0);
-        var klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        klp.TopMargin = UiKit.Dp(this, 8);
+        var klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, UiKit.Dp(this, 44));
+        klp.TopMargin = UiKit.Dp(this, 10);
         klp.BottomMargin = UiKit.Dp(this, 8);
         kindSp.LayoutParameters = klp;
         box.AddView(kindSp);
 
-        var amtEt = UiKit.Input(this, _theme, "المبلغ المستحق عليه...", InputTypes.ClassNumber);
-        amtEt.Text = entry.Amount.ToString();
-        box.AddView(amtEt);
-
         var noteEt = UiKit.Input(this, _theme, "ملاحظة (اختياري)...");
-        var nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        nlp.TopMargin = UiKit.Dp(this, 8);
-        noteEt.LayoutParameters = nlp;
         noteEt.Text = entry.Note;
         box.AddView(noteEt);
 
@@ -1536,24 +1681,17 @@ public sealed partial class MainActivity : Activity
             .SetView(box)
             .SetPositiveButton("حفظ", (_, _) =>
             {
-                string raw = ArabicUtils.ToAsciiDigits(amtEt.Text ?? "").Trim();
-                if (!int.TryParse(raw, out int amt) || amt < 0)
-                {
-                    ShowToast("أدخل مبلغاً صحيحاً");
-                    return;
-                }
                 entry.Kind = kindSp.SelectedItemPosition == 1 ? "تسوية" : "مفصول";
-                entry.Amount = amt;
                 entry.Note = noteEt.Text?.Trim() ?? "";
-                RunBackgroundTask("جاري الحفظ...", () => _db.UpsertSettlement(entry));
+                RunBackgroundTask("جاري الحفظ...", () => _db.UpsertSettlement(entry, _data.CycleYear, _data.CycleMonth));
             })
             .SetNegativeButton("إلغاء", (_, _) => { });
 
         if (isEdit)
         {
-            builder.SetNeutralButton("حذف من القائمة", (_, _) =>
+            builder.SetNeutralButton("إزالة (تفعيل المشترك)", (_, _) =>
             {
-                RunBackgroundTask("جاري الحذف...", () => _db.DeleteSettlement(entry.SubscriberId));
+                RunBackgroundTask("جاري الإزالة...", () => _db.DeleteSettlement(entry.SubscriberId, _data.CycleYear, _data.CycleMonth));
             });
         }
         builder.Show();
@@ -1652,13 +1790,12 @@ public sealed partial class MainActivity : Activity
         base.OnActivityResult(requestCode, resultCode, data);
         if (resultCode != Result.Ok || data?.Data == null) return;
 
-        if (requestCode == ReqPickDb || requestCode == ReqPickArchiveDb)
+        if (requestCode == ReqPickArchiveDb)
         {
-            bool archiveOnly = requestCode == ReqPickArchiveDb;
             var uri = data.Data;
-            RunBackgroundTask("جاري استيراد قاعدة البيانات...", () =>
+            RunBackgroundTask("جاري استيراد الشهر للأرشيف...", () =>
             {
-                string tmp = System.IO.Path.Combine(CacheDir!.AbsolutePath, "import_temp.db");
+                string tmp = System.IO.Path.Combine(CacheDir!.AbsolutePath, "import_arch_temp.db");
                 try
                 {
                     using (var input = ContentResolver!.OpenInputStream(uri))
@@ -1667,7 +1804,29 @@ public sealed partial class MainActivity : Activity
                         if (input == null) return (false, "تعذر قراءة الملف المختار");
                         input.CopyTo(output);
                     }
-                    return archiveOnly ? _db.ImportFileToArchive(tmp) : _db.RestoreMainDatabaseFromFile(tmp);
+                    return _db.ImportFileToArchive(tmp);
+                }
+                finally
+                {
+                    if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+                }
+            });
+        }
+        else if (requestCode == ReqPickDb)
+        {
+            var uri = data.Data;
+            RunRestoreMainDbTask("جاري استيراد قاعدة البيانات وفحص القراءات...", () =>
+            {
+                string tmp = System.IO.Path.Combine(CacheDir!.AbsolutePath, "import_temp.db");
+                try
+                {
+                    using (var input = ContentResolver!.OpenInputStream(uri))
+                    using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                    {
+                        if (input == null) return new RestoreDbResult { Ok = false, Message = "تعذر قراءة الملف المختار" };
+                        input.CopyTo(output);
+                    }
+                    return _db.RestoreMainDatabaseFromFile(tmp);
                 }
                 finally
                 {
@@ -1702,16 +1861,34 @@ public sealed partial class MainActivity : Activity
         }
     }
 
-    private void SendTodaySummaryToSupervisors()
+    private string GetPrimarySupervisorPhone()
     {
         string rawPhones = (_data.Settings.SupervisorPhones ?? "").Trim();
-        string firstPhone = rawPhones.Split(new[] { ',', '،', ';', ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        return rawPhones.Split(new[] { ',', '،', ';', ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+    }
+
+    private void SendTodaySummaryToSupervisors()
+    {
+        string firstPhone = GetPrimarySupervisorPhone();
         string summary = Fmt(
             $"*{_data.Settings.ProjectName}*\n" +
             $"📅 ملخص تحصيل اليوم ({DateTime.Now:yyyy-MM-dd})\n" +
             $"• المحصل اليوم: {FmtN(_data.TodayCollectedSum, true)} ريال ({FmtN(_data.TodayReceiptCount)} سند)\n" +
             $"• إجمالي تحصيل الدورة ({_data.CycleMonth}/{_data.CycleYear}): {FmtN(_data.CollectedSum, true)} من أصل {FmtN(_data.ActiveBillSum, true)} ريال");
         SendMessageExternal("whatsapp", firstPhone, summary);
+    }
+
+    private void SendDbToSupervisorWhatsApp()
+    {
+        string supPhone = GetPrimarySupervisorPhone();
+        if (!ArabicUtils.IsValidPhone(supPhone))
+        {
+            ShowToast("يرجى حفظ رقم المشرف أولاً في حقل رقم المشرف أعلاه");
+            return;
+        }
+        var res = _db.PrepareAdminExport(ArabicDigits);
+        if (!res.Ok) { ShowToast(res.PathOrError); return; }
+        ShareFileToWhatsAppPhone(res.PathOrError, "application/octet-stream", res.SummaryText, supPhone);
     }
 
     private void SendMessageExternal(string channel, string phone, string text)
@@ -1762,6 +1939,31 @@ public sealed partial class MainActivity : Activity
         {
             ShareFile(filePath, "application/pdf", "تقرير فاتورتي PDF", preferWhatsApp: false);
         }
+    }
+
+    private void ShareFileToWhatsAppPhone(string filePath, string mimeType, string text, string targetPhone)
+    {
+        string waPhone = ArabicUtils.FormatYemenWhatsAppNumber(targetPhone);
+        string? waPkg = FindInstalledWhatsApp();
+        if (!string.IsNullOrEmpty(waPhone) && waPkg != null)
+        {
+            try
+            {
+                var uri = FatoratyFileProvider.GetUriForSharedFile(System.IO.Path.GetFileName(filePath));
+                var intent = new Intent(Intent.ActionSend);
+                intent.SetType(mimeType);
+                intent.SetPackage(waPkg);
+                intent.PutExtra("jid", waPhone + "@s.whatsapp.net");
+                intent.PutExtra(Intent.ExtraStream, uri);
+                if (!string.IsNullOrWhiteSpace(text))
+                    intent.PutExtra(Intent.ExtraText, text);
+                intent.AddFlags(ActivityFlags.GrantReadUriPermission);
+                StartActivity(intent);
+                return;
+            }
+            catch { }
+        }
+        ShareFile(filePath, mimeType, text, preferWhatsApp: true);
     }
 
     private void ShareFile(string filePath, string mimeType, string text, bool preferWhatsApp)

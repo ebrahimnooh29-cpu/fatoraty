@@ -11,7 +11,6 @@ namespace FatoratyApp;
 
 public sealed partial class MainActivity
 {
-    // ==================== FULL-SCREEN PAYMENT PAGE ====================
     private void OpenPaymentPage(int listIdx, bool replaceTop = false)
     {
         var list = _colAdapter?.CurrentItems ?? ComputeFilteredCollectingList();
@@ -20,9 +19,9 @@ public sealed partial class MainActivity
         var sub = list[listIdx];
         bool hasPrev = listIdx > 0;
         bool hasNext = listIdx < list.Count - 1;
-        bool isLocked = sub.Paid > 0 || sub.HasPayment;
+        bool hasPrevPaid = sub.Paid > 0 || sub.HasPayment;
 
-        string title = isLocked ? "تفاصيل التحصيل (مقفل 🔒)" : "إدخال مبلغ متحصل";
+        string title = hasPrevPaid ? "إضافة دفعة / تفاصيل التحصيل" : "إدخال مبلغ متحصل";
         string subtitle = Fmt($"المشترك {FmtN(listIdx + 1)} من {FmtN(list.Count)}  |  {sub.Village}");
 
         var page = CreateSubPageScaffold(title, subtitle, out var bodyHost, out var footer);
@@ -34,7 +33,6 @@ public sealed partial class MainActivity
         };
         var content = UiKit.VBox(this, 2);
 
-        // Subscriber Info Card
         var infoCard = UiKit.Card(this, _theme, 12, 10);
         infoCard.AddView(UiKit.Label(this, Fmt($"{sub.Name}  (رقم: {FmtN(sub.Id)})"), _theme.Text, 15.5f, true));
         infoCard.AddView(UiKit.Label(this, Fmt($"المنطقة: {sub.Village}  |  رقم العداد: {sub.MeterNum}  |  الحالة: {(sub.State == "1" ? "موقوف" : "نشط")}"), _theme.Muted, 12.5f));
@@ -46,62 +44,24 @@ public sealed partial class MainActivity
         var kBill = MakeKpiBox(kpiRow, _theme.Text);
         kBill.Text = Fmt($"الفاتورة\n{FmtN(sub.Bill, true)}");
         var kPaid = MakeKpiBox(kpiRow, _theme.Success);
-        kPaid.Text = Fmt($"المحصل\n{FmtN(sub.Paid, true)}{(isLocked ? " 🔒" : "")}");
+        kPaid.Text = Fmt($"المحصل\n{FmtN(sub.Paid, true)}");
         var kRem = MakeKpiBox(kpiRow, sub.Remaining > 0 ? _theme.Danger : _theme.Success);
         kRem.Text = Fmt($"الباقي\n{FmtN(sub.Remaining, true)}");
         infoCard.AddView(kpiRow);
+        if (!string.IsNullOrEmpty(sub.Date))
+        {
+            var dtLbl = UiKit.Label(this, Fmt($"آخر سداد: {sub.Date}"), _theme.Muted, 11.5f);
+            var dtlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            dtlp.TopMargin = UiKit.Dp(this, 6);
+            dtLbl.LayoutParameters = dtlp;
+            infoCard.AddView(dtLbl);
+        }
         content.AddView(infoCard);
 
         EditText? amtInput = null;
         EditText noteInput;
 
-        if (isLocked)
-        {
-            var lockCard = UiKit.Card(this, _theme, 12, 10);
-            lockCard.Background = UiKit.RoundedBg(this, Color.Argb(32, 245, 158, 11), 12, _theme.Warning, 1);
-            lockCard.AddView(UiKit.Label(this,
-                "🔒 المبلغ المتحصل مقفل بعد إدخاله ولا يمكن تعديله من التطبيق؛ المسؤول فقط يقوم بتعديله عند استلام النسخة.",
-                _theme.Warning, 12.5f, true));
-            if (!string.IsNullOrEmpty(sub.Date))
-                lockCard.AddView(UiKit.Label(this, Fmt($"تاريخ السداد: {sub.Date}"), _theme.Muted, 11.5f));
-            content.AddView(lockCard);
-
-            var noteCard = UiKit.Card(this, _theme, 12, 10);
-            noteCard.AddView(UiKit.Label(this, "ملاحظة محلية (تُحفظ في local_extra.db فقط):", _theme.Muted, 12f, true));
-            noteInput = UiKit.Input(this, _theme, "اكتب ملاحظة...");
-            var nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-            nlp.TopMargin = UiKit.Dp(this, 6);
-            noteInput.LayoutParameters = nlp;
-            noteInput.Text = sub.Note;
-            noteCard.AddView(noteInput);
-
-            var msgBtn = UiKit.StyledBtn(this, "💬 مراسلة المشترك (واتساب / SMS / اتصال)", _theme.Primary, Color.White, 10, 12.5f);
-            var mlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-            mlp.TopMargin = UiKit.Dp(this, 10);
-            msgBtn.LayoutParameters = mlp;
-            msgBtn.Click += (_, _) => OpenSubscriberActionsDialog(sub);
-            noteCard.AddView(msgBtn);
-            content.AddView(noteCard);
-
-            AddNavFooterButtons(footer, hasPrev, hasNext,
-                onPrev: () => OpenPaymentPage(listIdx - 1, replaceTop: true),
-                onNextSkip: () => OpenPaymentPage(listIdx + 1, replaceTop: true),
-                primaryLabel: "حفظ الملاحظة",
-                onPrimary: () =>
-                {
-                    _db.SaveLocalNoteOnly(sub.Id, noteInput.Text?.Trim() ?? "");
-                    ReloadDataAndRefreshCurrent("تم حفظ الملاحظة المحلية");
-                    CloseSubPage();
-                },
-                saveNextLabel: hasNext ? "حفظ والتالي ◀" : null,
-                onSaveNext: () =>
-                {
-                    _db.SaveLocalNoteOnly(sub.Id, noteInput.Text?.Trim() ?? "");
-                    ReloadDataAndRefreshCurrent("تم حفظ الملاحظة");
-                    OpenPaymentPage(listIdx + 1, replaceTop: true);
-                });
-        }
-        else if (!_data.Settings.AllowEditData)
+        if (!_data.Settings.AllowEditData)
         {
             var closedCard = UiKit.Card(this, _theme, 12, 10);
             closedCard.Background = UiKit.RoundedBg(this, Color.Argb(35, 239, 68, 68), 12, _theme.Danger, 1);
@@ -119,28 +79,75 @@ public sealed partial class MainActivity
         else
         {
             var entryCard = UiKit.Card(this, _theme, 12, 10);
-            entryCard.AddView(UiKit.Label(this, "⚠️ تنبيه: بمجرد حفظ المبلغ سيُقفل تلقائياً ولا يمكن تعديله من التطبيق.", _theme.Warning, 11.5f, true));
 
-            amtInput = UiKit.Input(this, _theme, "أدخل المبلغ المتحصل...", InputTypes.ClassNumber);
+            if (hasPrevPaid)
+            {
+                entryCard.AddView(UiKit.Label(this,
+                    Fmt($"💡 تم تحصيل {FmtN(sub.Paid, true)} ريال سابقاً — أدخل أي مبلغ جديد لإضافته فوق السابق:"),
+                    _theme.Success, 12f, true));
+            }
+            else
+            {
+                entryCard.AddView(UiKit.Label(this, "أدخل المبلغ المتحصل:", _theme.Muted, 12f, true));
+            }
+
+            amtInput = UiKit.Input(this, _theme,
+                hasPrevPaid ? "إضافة مبلغ جديد فوق السابق..." : "أدخل المبلغ المتحصل...",
+                InputTypes.ClassNumber);
             amtInput.ImeOptions = hasNext ? ImeAction.Next : ImeAction.Done;
             var ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
             ilp.TopMargin = UiKit.Dp(this, 8);
             amtInput.LayoutParameters = ilp;
             entryCard.AddView(amtInput);
 
-            var fullBtn = UiKit.StyledBtn(this, Fmt($"تعبئة المبلغ كاملاً ({FmtN(sub.Bill, true)} ريال)"), _theme.Primary, Color.White, 10, 12.5f);
-            var flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-            flp.TopMargin = UiKit.Dp(this, 8);
-            flp.BottomMargin = UiKit.Dp(this, 10);
-            fullBtn.LayoutParameters = flp;
-            fullBtn.Click += (_, _) =>
+            var totalPreviewTv = UiKit.Label(this, "", _theme.Primary, 12f, true);
+            var tplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            tplp.TopMargin = UiKit.Dp(this, 5);
+            totalPreviewTv.LayoutParameters = tplp;
+            totalPreviewTv.Visibility = ViewStates.Gone;
+            entryCard.AddView(totalPreviewTv);
+
+            amtInput.TextChanged += (_, _) =>
             {
-                amtInput.Text = sub.Bill.ToString();
-                amtInput.SetSelection(amtInput.Text?.Length ?? 0);
+                string raw = ArabicUtils.ToAsciiDigits(amtInput.Text ?? "").Trim();
+                if (int.TryParse(raw, out int addVal) && addVal > 0)
+                {
+                    int newTot = sub.Paid + addVal;
+                    int newRem = Math.Max(0, sub.Bill - newTot);
+                    totalPreviewTv.Text = hasPrevPaid
+                        ? Fmt($"سيصبح الإجمالي المحصل: {FmtN(newTot, true)} ريال  |  الباقي الجديد: {FmtN(newRem, true)} ريال")
+                        : Fmt($"الباقي بعد السداد: {FmtN(newRem, true)} ريال");
+                    totalPreviewTv.Visibility = ViewStates.Visible;
+                }
+                else
+                {
+                    totalPreviewTv.Visibility = ViewStates.Gone;
+                }
             };
-            entryCard.AddView(fullBtn);
+
+            int quickFillAmt = sub.Remaining > 0 ? sub.Remaining : (hasPrevPaid ? 0 : sub.Bill);
+            if (quickFillAmt > 0)
+            {
+                string fillLabel = hasPrevPaid
+                    ? Fmt($"تعبئة المتبقي كاملاً ({FmtN(quickFillAmt, true)} ريال)")
+                    : Fmt($"تعبئة المبلغ كاملاً ({FmtN(quickFillAmt, true)} ريال)");
+                var fullBtn = UiKit.StyledBtn(this, fillLabel, _theme.Primary, Color.White, 10, 12.5f);
+                var flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+                flp.TopMargin = UiKit.Dp(this, 8);
+                flp.BottomMargin = UiKit.Dp(this, 10);
+                fullBtn.LayoutParameters = flp;
+                fullBtn.Click += (_, _) =>
+                {
+                    amtInput.Text = quickFillAmt.ToString();
+                    amtInput.SetSelection(amtInput.Text?.Length ?? 0);
+                };
+                entryCard.AddView(fullBtn);
+            }
 
             noteInput = UiKit.Input(this, _theme, "ملاحظة محلية (اختياري)...");
+            var nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            nlp.TopMargin = UiKit.Dp(this, quickFillAmt > 0 ? 0 : 10);
+            noteInput.LayoutParameters = nlp;
             noteInput.Text = sub.Note;
             entryCard.AddView(noteInput);
 
@@ -155,27 +162,47 @@ public sealed partial class MainActivity
             void SavePayment(bool goNext)
             {
                 string raw = ArabicUtils.ToAsciiDigits(amtInput.Text ?? "").Trim();
+                string newNote = noteInput.Text?.Trim() ?? "";
+
+                if (string.IsNullOrEmpty(raw) && hasPrevPaid)
+                {
+                    _db.SaveLocalNoteOnly(sub.Id, newNote);
+                    sub.Note = newNote;
+                    RenderCollectingList(preserveScroll: true);
+                    ShowToast("تم حفظ الملاحظة المحلية");
+                    if (goNext && listIdx + 1 < list.Count)
+                        OpenPaymentPage(listIdx + 1, replaceTop: true);
+                    else
+                        CloseSubPage();
+                    return;
+                }
+
                 if (!int.TryParse(raw, out int amt) || amt <= 0)
                 {
                     ShowToast("يرجى إدخال مبلغ صحيح أكبر من صفر");
                     return;
                 }
+
                 var res = _db.RecordPayment(new PayRequest
                 {
                     Id = sub.Id,
                     AmountAdded = amt,
-                    Note = noteInput.Text?.Trim() ?? ""
+                    Note = newNote
                 });
                 if (!res.Ok)
                 {
                     ShowToast(res.Message);
                     return;
                 }
-                ReloadDataAndRefreshCurrent(res.Message);
+
+                ApplyPaymentInMemory(sub.Id, amt, res.NewPaid, res.NewRemaining, res.Timestamp, newNote, res.Message);
+
                 if (goNext)
                 {
                     var updatedList = _colAdapter?.CurrentItems ?? ComputeFilteredCollectingList();
-                    int nextIdx = _colStatus == "unpaid" ? listIdx : listIdx + 1;
+                    int nextIdx = (_colStatus == "unpaid" || (_colStatus == "partial" && res.NewRemaining <= 0))
+                        ? listIdx
+                        : listIdx + 1;
                     if (nextIdx >= 0 && nextIdx < updatedList.Count)
                         OpenPaymentPage(nextIdx, replaceTop: true);
                     else
@@ -199,7 +226,7 @@ public sealed partial class MainActivity
             AddNavFooterButtons(footer, hasPrev, hasNext,
                 onPrev: () => OpenPaymentPage(listIdx - 1, replaceTop: true),
                 onNextSkip: () => OpenPaymentPage(listIdx + 1, replaceTop: true),
-                primaryLabel: "تأكيد وقفل",
+                primaryLabel: hasPrevPaid ? "إضافة وحفظ" : "حفظ",
                 onPrimary: () => SavePayment(false),
                 saveNextLabel: hasNext ? "حفظ والتالي ◀" : null,
                 onSaveNext: () => SavePayment(true));
@@ -209,11 +236,10 @@ public sealed partial class MainActivity
         bodyHost.AddView(scroll);
         OpenSubPage(page, replaceTop);
 
-        if (amtInput != null)
+        if (amtInput != null && (!hasPrevPaid || sub.Remaining > 0))
             UiKit.ShowKeyboardFor(this, amtInput);
     }
 
-    // ==================== FULL-SCREEN READING PAGE ====================
     private void OpenReadingPage(int listIdx, bool replaceTop = false)
     {
         var list = _readAdapter?.CurrentItems ?? ComputeFilteredReadingList();
@@ -234,10 +260,33 @@ public sealed partial class MainActivity
         };
         var content = UiKit.VBox(this, 2);
 
-        // Info & Historical Consumptions Card
         var infoCard = UiKit.Card(this, _theme, 12, 10);
         infoCard.AddView(UiKit.Label(this, Fmt($"{sub.Name}  (رقم: {FmtN(sub.Id)})"), _theme.Text, 15.5f, true));
-        infoCard.AddView(UiKit.Label(this, Fmt($"المنطقة: {sub.Village}  |  القراءة السابقة: {FmtN(sub.PrevReading)}"), _theme.Muted, 13f, true));
+
+        var kpiRow = UiKit.HBox(this);
+        var klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        klp.TopMargin = UiKit.Dp(this, 8);
+        kpiRow.LayoutParameters = klp;
+
+        var prevBox = UiKit.VBox(this, 8);
+        prevBox.SetGravity(GravityFlags.Center);
+        prevBox.Background = UiKit.RoundedBg(this,
+            Color.Argb(_theme.IsDark ? 55 : 28, _theme.Primary.R, _theme.Primary.G, _theme.Primary.B),
+            10, _theme.Primary, 2);
+        var pblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.3f);
+        pblp.LeftMargin = UiKit.Dp(this, 4);
+        prevBox.LayoutParameters = pblp;
+        prevBox.AddView(UiKit.Label(this, "القراءة السابقة", _theme.Primary, 11.5f, true, GravityFlags.Center));
+        prevBox.AddView(UiKit.Label(this, FmtN(sub.PrevReading), _theme.Text, 19f, true, GravityFlags.Center));
+        kpiRow.AddView(prevBox);
+
+        var villBox = MakeKpiBox(kpiRow, _theme.Text);
+        villBox.Text = Fmt($"المنطقة\n{sub.Village}");
+
+        var meterBox = MakeKpiBox(kpiRow, _theme.Muted);
+        meterBox.Text = Fmt($"رقم العداد\n{(string.IsNullOrEmpty(sub.MeterNum) ? "—" : sub.MeterNum)}");
+
+        infoCard.AddView(kpiRow);
 
         var histBox = UiKit.VBox(this, 9);
         histBox.Background = UiKit.RoundedBg(this, _theme.CardAlt, 10, _theme.Border, 1);
@@ -288,6 +337,18 @@ public sealed partial class MainActivity
             }
             entryCard.AddView(curEt);
 
+            var samePrevBtn = UiKit.StyledBtn(this, Fmt($"🔁 نفس السابقة — استهلاك صفر ({FmtN(sub.PrevReading)})"), _theme.CardAlt, _theme.Text, 10, 12f);
+            samePrevBtn.Background = UiKit.RoundedBg(this, _theme.CardAlt, 10, _theme.Border, 1);
+            var sblp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            sblp.TopMargin = UiKit.Dp(this, 8);
+            samePrevBtn.LayoutParameters = sblp;
+            samePrevBtn.Click += (_, _) =>
+            {
+                curEt.Text = sub.PrevReading.ToString();
+                curEt.SetSelection(curEt.Text?.Length ?? 0);
+            };
+            entryCard.AddView(samePrevBtn);
+
             var previewTv = UiKit.Label(this, Fmt($"أدخل قراءة ≥ {FmtN(sub.PrevReading)} (التعديل فوق السابقة متاح)"), _theme.Muted, 12.5f, true);
             var plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
             plp.TopMargin = UiKit.Dp(this, 8);
@@ -337,18 +398,19 @@ public sealed partial class MainActivity
 
             void CommitSave(int val, bool goNext)
             {
+                string newNote = noteEt.Text?.Trim() ?? "";
                 var res = _db.SaveReading(new ReadRequest
                 {
                     Id = sub.Id,
                     CurrentReading = val,
-                    Note = noteEt.Text?.Trim() ?? ""
+                    Note = newNote
                 });
                 if (!res.Ok)
                 {
                     ShowToast(res.Message);
                     return;
                 }
-                ReloadDataAndRefreshCurrent(res.Message);
+                ApplyReadingInMemory(sub.Id, val, newNote, res.Message);
                 if (goNext)
                 {
                     var updatedList = _readAdapter?.CurrentItems ?? ComputeFilteredReadingList();
@@ -431,24 +493,22 @@ public sealed partial class MainActivity
 
     private void AddSimpleNavFooter(LinearLayout footer, bool hasPrev, bool hasNext, Action onPrev, Action onNextSkip)
     {
-        if (hasPrev)
-        {
-            var prevBtn = UiKit.StyledBtn(this, "▶ السابق", _theme.CardAlt, _theme.Text, 10, 12f);
-            prevBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-            prevBtn.Click += (_, _) => onPrev();
-            footer.AddView(prevBtn);
-        }
-        if (hasNext)
-        {
-            var nextBtn = UiKit.StyledBtn(this, "التالي ◀", _theme.CardAlt, _theme.Text, 10, 12f);
-            var nlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-            if (hasPrev) nlp.RightMargin = UiKit.Dp(this, 6);
-            nextBtn.LayoutParameters = nlp;
-            nextBtn.Click += (_, _) => onNextSkip();
-            footer.AddView(nextBtn);
-        }
+        var prevBtn = UiKit.StyledBtn(this, "▶ السابق", _theme.CardAlt, hasPrev ? _theme.Text : _theme.Muted, 10, 12f);
+        prevBtn.Enabled = hasPrev;
+        prevBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        prevBtn.Click += (_, _) => onPrev();
+        footer.AddView(prevBtn);
+
+        var nextBtn = UiKit.StyledBtn(this, "التالي ◀", _theme.CardAlt, hasNext ? _theme.Text : _theme.Muted, 10, 12f);
+        nextBtn.Enabled = hasNext;
+        var nlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        nlp.RightMargin = UiKit.Dp(this, 6);
+        nextBtn.LayoutParameters = nlp;
+        nextBtn.Click += (_, _) => onNextSkip();
+        footer.AddView(nextBtn);
     }
 
+    // Opposite matching arrow buttons: ▶ (Previous) and ◀ (Next)
     private void AddNavFooterButtons(
         LinearLayout footer,
         bool hasPrev,
@@ -460,23 +520,25 @@ public sealed partial class MainActivity
         string? saveNextLabel,
         Action onSaveNext)
     {
-        var prevBtn = UiKit.StyledBtn(this, "▶", _theme.CardAlt, hasPrev ? _theme.Text : _theme.Muted, 10, 13f);
+        var prevBtn = UiKit.StyledBtn(this, "▶", _theme.CardAlt, hasPrev ? _theme.Text : _theme.Muted, 10, 14f);
+        prevBtn.Background = UiKit.RoundedBg(this, _theme.CardAlt, 10, _theme.Border, 1);
         prevBtn.Enabled = hasPrev;
-        prevBtn.LayoutParameters = new LinearLayout.LayoutParams(UiKit.Dp(this, 44), ViewGroup.LayoutParams.WrapContent);
+        prevBtn.LayoutParameters = new LinearLayout.LayoutParams(UiKit.Dp(this, 46), ViewGroup.LayoutParams.WrapContent);
         prevBtn.Click += (_, _) => onPrev();
         footer.AddView(prevBtn);
 
-        var skipBtn = UiKit.StyledBtn(this, "تجاوز", _theme.CardAlt, hasNext ? _theme.Text : _theme.Muted, 10, 11.5f);
-        skipBtn.Enabled = hasNext;
-        var slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
-        slp.RightMargin = UiKit.Dp(this, 5);
-        skipBtn.LayoutParameters = slp;
-        skipBtn.Click += (_, _) => onNextSkip();
-        footer.AddView(skipBtn);
+        var nextSkipBtn = UiKit.StyledBtn(this, "◀", _theme.CardAlt, hasNext ? _theme.Text : _theme.Muted, 10, 14f);
+        nextSkipBtn.Background = UiKit.RoundedBg(this, _theme.CardAlt, 10, _theme.Border, 1);
+        nextSkipBtn.Enabled = hasNext;
+        var slp = new LinearLayout.LayoutParams(UiKit.Dp(this, 46), ViewGroup.LayoutParams.WrapContent);
+        slp.RightMargin = UiKit.Dp(this, 6);
+        nextSkipBtn.LayoutParameters = slp;
+        nextSkipBtn.Click += (_, _) => onNextSkip();
+        footer.AddView(nextSkipBtn);
 
         var saveBtn = UiKit.StyledBtn(this, primaryLabel, _theme.Success, Color.White, 10, 12f);
         var svlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        svlp.RightMargin = UiKit.Dp(this, 5);
+        svlp.RightMargin = UiKit.Dp(this, 6);
         saveBtn.LayoutParameters = svlp;
         saveBtn.Click += (_, _) => onPrimary();
         footer.AddView(saveBtn);
@@ -485,14 +547,13 @@ public sealed partial class MainActivity
         {
             var saveNextBtn = UiKit.StyledBtn(this, saveNextLabel, _theme.Primary, Color.White, 10, 12f);
             var snlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.25f);
-            snlp.RightMargin = UiKit.Dp(this, 5);
+            snlp.RightMargin = UiKit.Dp(this, 6);
             saveNextBtn.LayoutParameters = snlp;
             saveNextBtn.Click += (_, _) => onSaveNext();
             footer.AddView(saveNextBtn);
         }
     }
 
-    // ==================== FULL-SCREEN TODAY RECEIPTS PAGE ====================
     private void OpenTodayReceiptsPage()
     {
         var page = CreateSubPageScaffold(
@@ -544,7 +605,6 @@ public sealed partial class MainActivity
         OpenSubPage(page);
     }
 
-    // ==================== FULL-SCREEN SEARCHABLE SUBSCRIBER PICKER ====================
     private void OpenSearchableSubscriberPage(string title, Action<CollectingRow> onPicked)
     {
         var page = CreateSubPageScaffold(title, "ابحث بالاسم أو رقم الاشتراك ثم اضغط على المشترك", out var bodyHost, out var footer);
@@ -555,7 +615,7 @@ public sealed partial class MainActivity
         var lv = new ListView(this)
         {
             DividerHeight = UiKit.Dp(this, 1),
-            FastScrollEnabled = true,
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         var lvlp = (LinearLayout.LayoutParams)lv.LayoutParameters;
@@ -567,12 +627,13 @@ public sealed partial class MainActivity
         {
             string q = (searchEt.Text ?? "").Trim();
             if (string.IsNullOrEmpty(q))
-                filtered = _data.Collecting.ToList();
+                filtered = _data.Collecting.OrderBy(s => s.CustomOrder).ThenBy(s => s.Id).ToList();
             else
                 filtered = _data.Collecting
                     .Select(s => (s, sc: ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q)))
                     .Where(x => x.sc >= 0)
                     .OrderByDescending(x => x.sc)
+                    .ThenBy(x => x.s.CustomOrder)
                     .Select(x => x.s)
                     .ToList();
 
@@ -603,7 +664,6 @@ public sealed partial class MainActivity
         UiKit.ShowKeyboardFor(this, searchEt);
     }
 
-    // ==================== SUBSCRIBER MESSAGING DIALOG ====================
     private void OpenSubscriberActionsDialog(CollectingRow sub)
     {
         string phone = sub.EffectivePhone;

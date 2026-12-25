@@ -8,7 +8,37 @@ public static class PdfReportGenerator
     public static string GenerateReportPdf(string shareDir, string projectName, ReportResult report, bool arabicDigits)
     {
         Directory.CreateDirectory(shareDir);
-        string fileName = $"fatoraty_report_{DateTime.Now:yyyyMMdd_HHmmss}.pdf";
+
+        string typePart = report.ReportType switch
+        {
+            "paid" => "المتحصل",
+            "deferred" => "المؤجل",
+            "unpaid" => "غير_المسددين",
+            "village" => "منطقة",
+            "single" => report.Subscriber != null ? $"فردي_{report.Subscriber.SubscriberId}" : "فردي",
+            "settlements" => "المفصولين_والتسوية",
+            _ => "شامل"
+        };
+
+        string villPart = (!string.IsNullOrEmpty(report.SelectedVillage) && report.SelectedVillage != "الكل")
+            ? "_" + ArabicUtils.SanitizeFileSegment(report.SelectedVillage)
+            : "";
+
+        string cyclePart;
+        if (report.SelectedCycle == "all")
+            cyclePart = "_جميع_الشهور";
+        else if (!string.IsNullOrEmpty(report.SelectedCycle) && report.SelectedCycle.Contains('|'))
+        {
+            var cp = report.SelectedCycle.Split('|');
+            cyclePart = $"_{ArabicUtils.SanitizeFileSegment(cp[1])}-{ArabicUtils.SanitizeFileSegment(cp[0])}";
+        }
+        else
+        {
+            string pClean = ArabicUtils.SanitizeFileSegment(report.PeriodText.Replace("الدورة الحالية:", "").Replace("دورة", ""));
+            cyclePart = string.IsNullOrEmpty(pClean) ? "" : "_" + pClean;
+        }
+
+        string fileName = $"فاتورتي_{typePart}{villPart}{cyclePart}_{DateTime.Now:HHmm}.pdf";
         string outputPath = System.IO.Path.Combine(shareDir, fileName);
 
         const int pageW = 595;
@@ -163,7 +193,8 @@ public static class PdfReportGenerator
 
                 if (isSingle)
                 {
-                    canvas.DrawText(D($"{r.Month}/{r.Year}"), (colX[0] + colX[1]) / 2f, y + 14, cellCenter);
+                    string cycTxt = $"{r.Month}/{r.Year}" + (string.IsNullOrEmpty(r.KindLabel) ? "" : $" ({r.KindLabel})");
+                    canvas.DrawText(D(cycTxt), (colX[0] + colX[1]) / 2f, y + 14, cellCenter);
                     canvas.DrawText(N(r.PrevReading), (colX[1] + colX[2]) / 2f, y + 14, cellCenter);
                     canvas.DrawText(r.CurrentReading.HasValue ? N(r.CurrentReading.Value) : "—", (colX[2] + colX[3]) / 2f, y + 14, cellCenter);
                     canvas.DrawText(N(r.Usage), (colX[3] + colX[4]) / 2f, y + 14, cellCenter);

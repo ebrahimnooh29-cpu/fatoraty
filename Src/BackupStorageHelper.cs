@@ -11,6 +11,43 @@ public static class BackupStorageHelper
 {
     public const string FolderName = "Fatoraty";
 
+    public static string GetCrashLogPath(Context context) =>
+        System.IO.Path.Combine(context.FilesDir?.AbsolutePath ?? "", "crash_log.txt");
+
+    public static bool HasCrashLog(Context context)
+    {
+        try
+        {
+            string p = GetCrashLogPath(context);
+            return File.Exists(p) && new FileInfo(p).Length > 0;
+        }
+        catch { return false; }
+    }
+
+    public static void ClearCrashLog(Context context)
+    {
+        try
+        {
+            string p = GetCrashLogPath(context);
+            if (File.Exists(p)) File.Delete(p);
+        }
+        catch { }
+    }
+
+    public static string? PrepareCrashLogForShare(Context context, string shareDir)
+    {
+        try
+        {
+            string src = GetCrashLogPath(context);
+            if (!File.Exists(src) || new FileInfo(src).Length == 0) return null;
+            Directory.CreateDirectory(shareDir);
+            string dest = System.IO.Path.Combine(shareDir, $"fatoraty_crash_log_{DateTime.Now:yyyyMMdd_HHmm}.txt");
+            File.Copy(src, dest, true);
+            return dest;
+        }
+        catch { return null; }
+    }
+
     public static (bool Ok, string Message) SaveToDownloadsFatoraty(Context context, string sourceFilePath, string targetFileName)
     {
         if (!File.Exists(sourceFilePath))
@@ -65,7 +102,7 @@ public static class BackupStorageHelper
         try
         {
             string logText = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ({source})\n{ex}\n--------------------\n";
-            string localLog = System.IO.Path.Combine(context.FilesDir?.AbsolutePath ?? "", "crash_log.txt");
+            string localLog = GetCrashLogPath(context);
             File.AppendAllText(localLog, logText);
         }
         catch { }

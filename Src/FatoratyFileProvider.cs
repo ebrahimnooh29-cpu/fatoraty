@@ -33,6 +33,7 @@ public sealed class FatoratyFileProvider : ContentProvider
     {
         string name = (uri.LastPathSegment ?? "").ToLowerInvariant();
         if (name.EndsWith(".pdf")) return "application/pdf";
+        if (name.EndsWith(".txt")) return "text/plain";
         return "application/octet-stream";
     }
 

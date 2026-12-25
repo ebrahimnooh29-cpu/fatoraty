@@ -99,7 +99,7 @@ public sealed class CollectingAdapter : BaseAdapter
         if (item.Paid > 0)
         {
             h.PaidTv.SetTextColor(_theme.Success);
-            h.PaidTv.Text = ArabicUtils.FormatNum(item.Paid, _arabicDigits) + " 🔒";
+            h.PaidTv.Text = ArabicUtils.FormatNum(item.Paid, _arabicDigits);
         }
         else
         {
@@ -312,8 +312,8 @@ public sealed class ReportRowAdapter : BaseAdapter
 
             h = new Holder
             {
-                C1 = MakeCell(1.0f, GravityFlags.Center, false),
-                C2 = MakeCell(2.5f, GravityFlags.Right | GravityFlags.CenterVertical, false),
+                C1 = MakeCell(1.05f, GravityFlags.Center, false),
+                C2 = MakeCell(2.45f, GravityFlags.Right | GravityFlags.CenterVertical, false),
                 C3 = MakeCell(1.1f, GravityFlags.Center, false),
                 C4 = MakeCell(1.1f, GravityFlags.Center, true),
                 C5 = MakeCell(1.1f, GravityFlags.Center, false)
@@ -331,11 +331,18 @@ public sealed class ReportRowAdapter : BaseAdapter
 
         if (_reportType == "single")
         {
-            h.C1.SetTextColor(_theme.Text);
-            h.C1.Text = ArabicUtils.FormatDisplay($"{item.Month}/{item.Year}", _arabicDigits);
+            string cycText = $"{item.Month}/{item.Year}";
+            if (!string.IsNullOrEmpty(item.KindLabel)) cycText += $"\n({item.KindLabel})";
+            h.C1.SetTextColor(!string.IsNullOrEmpty(item.KindLabel) ? _theme.Danger : _theme.Text);
+            h.C1.Text = ArabicUtils.FormatDisplay(cycText, _arabicDigits);
+
+            // Clean RTL arrow from Previous (right) <- Current (left) without "ق:" prefix
+            string prevR = ArabicUtils.FormatNum(item.PrevReading, _arabicDigits);
             string curR = item.CurrentReading.HasValue ? ArabicUtils.FormatNum(item.CurrentReading.Value, _arabicDigits) : "—";
-            h.C2.SetTextColor(_theme.Muted);
-            h.C2.Text = ArabicUtils.FormatDisplay($"ق: {ArabicUtils.FormatNum(item.PrevReading, _arabicDigits)} → {curR} (+{ArabicUtils.FormatNum(item.Usage, _arabicDigits)})", _arabicDigits);
+            string usgR = ArabicUtils.FormatNum(item.Usage, _arabicDigits);
+            h.C2.SetTextColor(_theme.Text);
+            h.C2.Text = $"\u200F{prevR} \u200F← \u200F{curR}  (\u200E+{usgR})";
+
             h.C3.SetTextColor(_theme.Text);
             h.C3.Text = ArabicUtils.FormatNum(item.Bill, _arabicDigits);
             h.C4.SetTextColor(_theme.Success);
@@ -348,7 +355,8 @@ public sealed class ReportRowAdapter : BaseAdapter
             h.C1.SetTextColor(_theme.Muted);
             h.C1.Text = ArabicUtils.FormatNum(item.SubscriberId, _arabicDigits);
             h.C2.SetTextColor(_theme.Text);
-            h.C2.Text = item.Name;
+            string nm = item.Name + (item.Year > 0 && !string.IsNullOrEmpty(item.Month) ? $" ({ArabicUtils.FormatDisplay($"{item.Month}/{item.Year}", _arabicDigits)})" : "");
+            h.C2.Text = nm;
             h.C3.SetTextColor(_theme.Muted);
             h.C3.Text = item.Village;
             h.C4.SetTextColor(item.KindLabel == "مفصول" ? _theme.Danger : _theme.Warning);
@@ -485,5 +493,110 @@ public sealed class SettlementAdapter : BaseAdapter
         int pad = UiKit.Dp(_ctx, 2);
         tv.SetPadding(pad, 0, pad, 0);
         return tv;
+    }
+}
+
+public sealed class CustomSortAdapter : BaseAdapter
+{
+    private readonly Context _ctx;
+    private readonly AppTheme _theme;
+    private readonly bool _arabicDigits;
+    private List<(CollectingRow Row, int GlobalPos)> _items = new();
+    private int _selectedSubId;
+
+    public CustomSortAdapter(Context ctx, AppTheme theme, bool arabicDigits)
+    {
+        _ctx = ctx;
+        _theme = theme;
+        _arabicDigits = arabicDigits;
+    }
+
+    public void UpdateData(List<(CollectingRow Row, int GlobalPos)> items, int selectedSubId)
+    {
+        _items = items;
+        _selectedSubId = selectedSubId;
+        NotifyDataSetChanged();
+    }
+
+    public override int Count => _items.Count;
+    public override Java.Lang.Object GetItem(int position) => position;
+    public override long GetItemId(int position) => _items[position].Row.Id;
+
+    private sealed class Holder : Java.Lang.Object
+    {
+        public LinearLayout Box = null!;
+        public TextView PosTv = null!;
+        public TextView NameTv = null!;
+        public TextView BadgeTv = null!;
+    }
+
+    public override View GetView(int position, View? convertView, ViewGroup? parent)
+    {
+        Holder h;
+        LinearLayout outer;
+        if (convertView is LinearLayout existing && existing.Tag is Holder eh)
+        {
+            outer = existing;
+            h = eh;
+        }
+        else
+        {
+            outer = UiKit.VBox(_ctx);
+            int op = UiKit.Dp(_ctx, 3);
+            outer.SetPadding(op, op, op, op);
+
+            var box = UiKit.HBox(_ctx);
+            int ph = UiKit.Dp(_ctx, 10), pv = UiKit.Dp(_ctx, 10);
+            box.SetPadding(ph, pv, ph, pv);
+            box.SetGravity(GravityFlags.CenterVertical);
+
+            var posTv = UiKit.Label(_ctx, "", _theme.Muted, 12.5f, true, GravityFlags.Center);
+            var plp = new LinearLayout.LayoutParams(UiKit.Dp(_ctx, 38), ViewGroup.LayoutParams.WrapContent);
+            plp.LeftMargin = UiKit.Dp(_ctx, 6);
+            posTv.LayoutParameters = plp;
+
+            var nameTv = UiKit.Label(_ctx, "", _theme.Text, 13f, false);
+            nameTv.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+
+            var badgeTv = UiKit.Badge(_ctx, "محدد ✓", _theme.Primary, Color.White);
+            var blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+            blp.RightMargin = UiKit.Dp(_ctx, 6);
+            badgeTv.LayoutParameters = blp;
+
+            box.AddView(posTv);
+            box.AddView(nameTv);
+            box.AddView(badgeTv);
+            outer.AddView(box, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+
+            h = new Holder { Box = box, PosTv = posTv, NameTv = nameTv, BadgeTv = badgeTv };
+            outer.Tag = h;
+        }
+
+        var entry = _items[position];
+        bool isSel = entry.Row.Id == _selectedSubId;
+
+        h.PosTv.Text = ArabicUtils.FormatNum(entry.GlobalPos, _arabicDigits);
+        h.NameTv.Text = ArabicUtils.FormatDisplay(
+            $"{entry.Row.Name} ({ArabicUtils.FormatNum(entry.Row.Id, _arabicDigits)}) — {entry.Row.Village}",
+            _arabicDigits);
+
+        if (isSel)
+        {
+            h.Box.Background = UiKit.RoundedBg(_ctx, _theme.RowSelectedBg, 10, _theme.Primary, 2);
+            h.PosTv.SetTextColor(_theme.Primary);
+            h.NameTv.SetTextColor(_theme.IsDark ? Color.White : _theme.PrimaryDark);
+            h.NameTv.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
+            h.BadgeTv.Visibility = ViewStates.Visible;
+        }
+        else
+        {
+            h.Box.Background = UiKit.RoundedBg(_ctx, position % 2 == 0 ? _theme.RowEven : _theme.RowOdd, 8, _theme.Border, 1);
+            h.PosTv.SetTextColor(_theme.Muted);
+            h.NameTv.SetTextColor(_theme.Text);
+            h.NameTv.SetTypeface(Typeface.Default, TypefaceStyle.Normal);
+            h.BadgeTv.Visibility = ViewStates.Gone;
+        }
+
+        return outer;
     }
 }

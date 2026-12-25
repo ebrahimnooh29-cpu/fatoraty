@@ -31,6 +31,7 @@ public sealed class AppTheme
     public Color RowOdd { get; }
     public Color RowStopped { get; }
     public Color RowAnomaly { get; }
+    public Color RowSelectedBg { get; }
     public Color NavBg { get; }
 
     public AppTheme(bool dark)
@@ -54,6 +55,7 @@ public sealed class AppTheme
             RowOdd = Color.ParseColor("#16223C");
             RowStopped = Color.ParseColor("#3B1D24");
             RowAnomaly = Color.ParseColor("#3D2E14");
+            RowSelectedBg = Color.ParseColor("#312E81");
             NavBg = Color.ParseColor("#131C31");
         }
         else
@@ -74,6 +76,7 @@ public sealed class AppTheme
             RowOdd = Color.ParseColor("#F8FAFC");
             RowStopped = Color.ParseColor("#FEE2E2");
             RowAnomaly = Color.ParseColor("#FEF3C7");
+            RowSelectedBg = Color.ParseColor("#DBEAFE");
             NavBg = Color.ParseColor("#FFFFFF");
         }
     }
@@ -169,7 +172,8 @@ public static class UiKit
         var ll = new LinearLayout(ctx)
         {
             Orientation = Android.Widget.Orientation.Horizontal,
-            LayoutDirection = Android.Views.LayoutDirection.Rtl
+            LayoutDirection = Android.Views.LayoutDirection.Rtl,
+            BaselineAligned = false
         };
         if (padDp > 0)
         {
@@ -271,9 +275,9 @@ public static class UiKit
     {
         var sp = new Spinner(ctx);
         sp.Background = RoundedBg(ctx, t.CardAlt, 10, t.Border, 1);
-        int ph = Dp(ctx, 8), pv = Dp(ctx, 4);
+        int ph = Dp(ctx, 8), pv = Dp(ctx, 2);
         sp.SetPadding(ph, pv, ph, pv);
-        sp.SetMinimumHeight(Dp(ctx, 40));
+        sp.SetMinimumHeight(Dp(ctx, 44));
         sp.Adapter = new ThemedSpinnerAdapter(ctx, t, items);
         return sp;
     }
@@ -283,6 +287,7 @@ public static class UiKit
         sp.Adapter = new ThemedSpinnerAdapter(ctx, t, items);
         if (items.Count > 0)
             sp.SetSelection(Math.Clamp(selectedIdx, 0, items.Count - 1), false);
+        sp.RequestLayout();
     }
 
     public static BaseAdapter SimpleListAdapter(Context ctx, AppTheme t, List<string> items)
@@ -343,12 +348,14 @@ public static class UiKit
             var tv = convertView as TextView ?? new TextView(_ctx);
             tv.Text = _items[position];
             tv.SetTextColor(_theme.Text);
-            tv.SetTextSize(ComplexUnitType.Sp, 12f);
+            tv.SetTextSize(ComplexUnitType.Sp, 12.2f);
             tv.SetSingleLine(true);
+            tv.SetMaxLines(1);
             tv.Ellipsize = TextUtils.TruncateAt.End;
             tv.Gravity = GravityFlags.Right | GravityFlags.CenterVertical;
-            int ph = Dp(_ctx, 6), pv = Dp(_ctx, 8);
-            tv.SetPadding(ph, pv, ph, pv);
+            tv.SetHeight(Dp(_ctx, 40));
+            int ph = Dp(_ctx, 6);
+            tv.SetPadding(ph, 0, ph, 0);
             return tv;
         }
 
@@ -360,7 +367,7 @@ public static class UiKit
             tv.SetBackgroundColor(_theme.Card);
             tv.SetTextSize(ComplexUnitType.Sp, 13.5f);
             tv.Gravity = GravityFlags.Right | GravityFlags.CenterVertical;
-            int ph = Dp(_ctx, 12), pv = Dp(_ctx, 10);
+            int ph = Dp(_ctx, 12), pv = Dp(_ctx, 11);
             tv.SetPadding(ph, pv, ph, pv);
             return tv;
         }

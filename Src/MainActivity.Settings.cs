@@ -24,7 +24,6 @@ public sealed partial class MainActivity
         _settingsScroll.RemoveAllViews();
         var root = UiKit.VBox(this, 10);
 
-        // Card 1: Edit Mode, Display & Alerts Preferences
         var prefCard = UiKit.Card(this, _theme, 12, 10);
         prefCard.AddView(UiKit.Label(this, "⚙️ التحكم والمظهر والأرقام والتنبيهات", _theme.Text, 14.5f, true));
 
@@ -55,7 +54,15 @@ public sealed partial class MainActivity
             RebuildEntireUiForThemeChange();
         };
 
-        // Project Name
+        var fastScrollSw = MakeSwitchRow(prefCard, "إظهار شريط السحب السريع في القوائم (FastScroll)", _data.Settings.EnableFastScroll);
+        fastScrollSw.CheckedChange += (_, e) =>
+        {
+            _data.Settings.EnableFastScroll = e.IsChecked;
+            _db.SaveSettings(_data.Settings);
+            ApplyFastScrollPreference();
+            ShowToast(e.IsChecked ? "تم تفعيل شريط السحب السريع" : "تم إيقاف شريط السحب السريع");
+        };
+
         var projLbl = UiKit.Label(this, "اسم المشروع (يظهر في تقارير PDF):", _theme.Muted, 11.5f);
         var plblLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         plblLp.TopMargin = UiKit.Dp(this, 10);
@@ -66,7 +73,6 @@ public sealed partial class MainActivity
         projEt.Text = _data.Settings.ProjectName;
         prefCard.AddView(projEt);
 
-        // Fallback Consumption Limit
         var limLbl = UiKit.Label(this, "حد الاستهلاك الاحتياطي (عند عدم وجود سجل استهلاك سابق للمشترك):", _theme.Muted, 11.5f);
         var llblLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         llblLp.TopMargin = UiKit.Dp(this, 8);
@@ -77,8 +83,7 @@ public sealed partial class MainActivity
         limEt.Text = _data.Settings.HighConsumptionLimit.ToString();
         prefCard.AddView(limEt);
 
-        // Supervisor Phones
-        var supLbl = UiKit.Label(this, "رقم المشرف (لإرسال ملخص التحصيل اليومي عبر واتساب):", _theme.Muted, 11.5f);
+        var supLbl = UiKit.Label(this, "رقم المشرف (لإرسال ملخص اليوم أو النسخة عبر واتساب):", _theme.Muted, 11.5f);
         var slblLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         slblLp.TopMargin = UiKit.Dp(this, 8);
         supLbl.LayoutParameters = slblLp;
@@ -121,16 +126,22 @@ public sealed partial class MainActivity
         prefCard.AddView(savePrefBtn);
         root.AddView(prefCard);
 
-        // Card 2: Database Management (fatoraty.db)
         var dbCard = UiKit.Card(this, _theme, 12, 10);
         dbCard.AddView(UiKit.Label(this, "🗄️ قاعدة بيانات المسؤول (fatoraty.db)", _theme.Text, 14.5f, true));
-        dbCard.AddView(UiKit.Label(this, "يحافظ ملف fatoraty.db على الجداول القياسية؛ ويمكنك اختيار حفظ أرقام الهواتف فيه من شاشة ربط جهات الاتصال.", _theme.Muted, 11.5f));
+        dbCard.AddView(UiKit.Label(this, "يحافظ ملف fatoraty.db على الجداول القياسية؛ ويمكنك إرسال النسخة للمسؤول أو لرقم المشرف مباشرة.", _theme.Muted, 11.5f));
 
         AddActionButton(dbCard, "📤 إرسال الشهر الحالي للمسؤول (واتساب)", _theme.Success, () =>
         {
             var res = _db.PrepareAdminExport(ArabicDigits);
             if (!res.Ok) { ShowToast(res.PathOrError); return; }
             ShareFile(res.PathOrError, "application/octet-stream", res.SummaryText, preferWhatsApp: true);
+        });
+
+        AddActionButton(dbCard, "👤 إرسال النسخة لرقم المشرف (واتساب)", Color.ParseColor("#0D9488"), () =>
+        {
+            _data.Settings.SupervisorPhones = supEt.Text?.Trim() ?? "";
+            _db.SaveSettings(_data.Settings);
+            SendDbToSupervisorWhatsApp();
         });
 
         AddActionButton(dbCard, "💾 مشاركة / حفظ نسخة fatoraty.db", _theme.Primary, () =>
@@ -143,7 +154,6 @@ public sealed partial class MainActivity
         AddActionButton(dbCard, "📥 استيراد قاعدة بيانات (Restore DB)", _theme.Warning, () => LaunchDbPicker(false));
         root.AddView(dbCard);
 
-        // Card 3: Backups in Download/Fatoraty/
         var bkCard = UiKit.Card(this, _theme, 12, 10);
         bkCard.AddView(UiKit.Label(this, "🛡️ النسخ الاحتياطية (Download/Fatoraty)", _theme.Text, 14.5f, true));
         bkCard.AddView(UiKit.Label(this, "حفظ ومعاينة واسترجاع وحذف نسخ fatoraty.db و local_extra.db.", _theme.Muted, 11.5f));
@@ -156,17 +166,51 @@ public sealed partial class MainActivity
         AddActionButton(bkCard, "♻️ استعراض واسترجاع النسخ الاحتياطية (صفحة كاملة)", _theme.CardAlt, () => OpenBackupsPage("all"), _theme.Text);
         root.AddView(bkCard);
 
-        // Card 4: Local & Management Tools (Full-Screen SubPages)
         var localCard = UiKit.Card(this, _theme, 12, 10);
         localCard.AddView(UiKit.Label(this, "🧰 أدوات الإدارة والتنظيم (صفحات كاملة)", _theme.Text, 14.5f, true));
 
         AddActionButton(localCard, "📱 ربط جهات الاتصال (مراجعة تفصيلية + حفظ للمسؤول)", _theme.Primary, () => OpenContactsPage("suggested"));
-        AddActionButton(localCard, "↕️ الترتيب اليدوي المتطور للمشتركين", _theme.CardAlt, OpenCustomSortPage, _theme.Text);
-        AddActionButton(localCard, "🗂️ أرشفة متقدمة للشهور السابقة", _theme.CardAlt, () => OpenArchivePage(), _theme.Text);
+        AddActionButton(localCard, "↕️ الترتيب اليدوي والترتيب الذكي للمشتركين", _theme.CardAlt, OpenCustomSortPage, _theme.Text);
+        AddActionButton(localCard, "🗂️ أرشفة الشهور السابقة", _theme.CardAlt, () => OpenArchivePage(), _theme.Text);
         AddActionButton(localCard, "💬 تعديل قوالب رسائل واتساب / SMS", _theme.CardAlt, OpenTemplatesPage, _theme.Text);
         root.AddView(localCard);
 
-        // Card 5: Sheet Cleanup
+        if (BackupStorageHelper.HasCrashLog(this))
+        {
+            var crashCard = UiKit.Card(this, _theme, 12, 10);
+            crashCard.AddView(UiKit.Label(this, "🐞 سجل الأعطال الفني", _theme.Warning, 13.5f, true));
+            crashCard.AddView(UiKit.Label(this, "يوجد سجل أعطال مسجّل؛ يمكنك مشاركته لتشخيص أي إغلاق مفاجئ.", _theme.Muted, 11.5f));
+
+            var cRow = UiKit.HBox(this);
+            var crlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            crlp.TopMargin = UiKit.Dp(this, 6);
+            cRow.LayoutParameters = crlp;
+
+            var shareLogBtn = UiKit.StyledBtn(this, "📤 مشاركة سجل الأعطال", _theme.Warning, Color.White, 8, 12f);
+            shareLogBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.3f);
+            shareLogBtn.Click += (_, _) =>
+            {
+                string? path = BackupStorageHelper.PrepareCrashLogForShare(this, _db.ShareDir);
+                if (string.IsNullOrEmpty(path)) { ShowToast("لا يوجد سجل أعطال"); return; }
+                ShareFile(path, "text/plain", "سجل أعطال تطبيق فاتورتي", preferWhatsApp: false);
+            };
+            cRow.AddView(shareLogBtn);
+
+            var clearLogBtn = UiKit.StyledBtn(this, "🗑️ مسح", _theme.CardAlt, _theme.Text, 8, 12f);
+            var cllp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.7f);
+            cllp.RightMargin = UiKit.Dp(this, 6);
+            clearLogBtn.LayoutParameters = cllp;
+            clearLogBtn.Click += (_, _) =>
+            {
+                BackupStorageHelper.ClearCrashLog(this);
+                ShowToast("تم مسح سجل الأعطال");
+                PopulateSettingsContent();
+            };
+            cRow.AddView(clearLogBtn);
+            crashCard.AddView(cRow);
+            root.AddView(crashCard);
+        }
+
         var dangerCard = UiKit.Card(this, _theme, 12, 16);
         dangerCard.AddView(UiKit.Label(this, "⚠️ إدارة الكشوف الحالية", _theme.Danger, 14f, true));
         AddActionButton(dangerCard, "🧹 مسح كشف القراءات الحالي", _theme.Danger, () => ConfirmClearSheet("reading", "القراءات"));
@@ -216,7 +260,6 @@ public sealed partial class MainActivity
             .Show();
     }
 
-    // ==================== FULL-SCREEN CONTACTS REVIEW PAGE (WITH ADMIN DB SAVE OPTION) ====================
     private void OpenContactsPage(string filterTab = "suggested", bool replaceTop = false)
     {
         int suggestedCnt = _data.Collecting.Count(s => s.MatchType == "suggested_name");
@@ -229,11 +272,9 @@ public sealed partial class MainActivity
         string subTitle = Fmt($"اقتراحات: {FmtN(suggestedCnt)} | مطابق: {FmtN(matchedCnt)} | غير مربوط: {FmtN(unlinkedCnt)}");
         var page = CreateSubPageScaffold("ربط ومراجعة جهات الاتصال", subTitle, out var bodyHost, out var footer);
 
-        // Search box
         var searchEt = UiKit.Input(this, _theme, "🔍 ابحث بالاسم أو الرقم داخل جهات الاتصال...");
         bodyHost.AddView(searchEt);
 
-        // Filter Chips
         var chipsScroll = new HorizontalScrollView(this)
         {
             HorizontalScrollBarEnabled = false,
@@ -253,6 +294,10 @@ public sealed partial class MainActivity
         c2.Click += (_, _) => OpenContactsPage("matched", replaceTop: true);
         chipsRow.AddView(c2);
 
+        var cLocalOnly = UiKit.Chip(this, _theme, Fmt($"محلي فقط ({FmtN(unsyncedMatched)})"), filterTab == "local_only", _theme.Primary);
+        cLocalOnly.Click += (_, _) => OpenContactsPage("local_only", replaceTop: true);
+        chipsRow.AddView(cLocalOnly);
+
         var c3 = UiKit.Chip(this, _theme, Fmt($"غير مربوط ({FmtN(unlinkedCnt)})"), filterTab == "unlinked", _theme.Danger);
         c3.Click += (_, _) => OpenContactsPage("unlinked", replaceTop: true);
         chipsRow.AddView(c3);
@@ -260,11 +305,10 @@ public sealed partial class MainActivity
         chipsScroll.AddView(chipsRow);
         bodyHost.AddView(chipsScroll);
 
-        // Bulk sync banner if matched numbers exist not yet in fatoraty.db
         if (unsyncedMatched > 0)
         {
             var syncBanner = UiKit.StyledBtn(this,
-                Fmt($"📤 حفظ جميع الأرقام المعتمدة ({FmtN(unsyncedMatched)}) في قاعدة المسؤول (fatoraty.db)"),
+                Fmt($"📤 حفظ جميع الأرقام المحلية ({FmtN(unsyncedMatched)}) في قاعدة المسؤول (fatoraty.db)"),
                 _theme.Success, Color.White, 10, 12f);
             var sblp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
             sblp.BottomMargin = UiKit.Dp(this, 6);
@@ -286,7 +330,6 @@ public sealed partial class MainActivity
             bodyHost.AddView(syncBanner);
         }
 
-        // Scrollable list of cards
         var scroll = new ScrollView(this)
         {
             LayoutDirection = Android.Views.LayoutDirection.Rtl,
@@ -303,17 +346,22 @@ public sealed partial class MainActivity
 
             IEnumerable<CollectingRow> src = filterTab switch
             {
-                "suggested" => _data.Collecting.Where(s => s.MatchType == "suggested_name").OrderByDescending(s => s.MatchScore),
+                "suggested" => _data.Collecting.Where(s => s.MatchType == "suggested_name").OrderByDescending(s => s.MatchScore).ThenBy(s => s.CustomOrder),
                 "matched" => _data.Collecting.Where(s => s.MatchType == "exact_phone" || s.MatchType == "manual" || s.MatchType == "db_only").OrderBy(s => s.CustomOrder),
+                "local_only" => _data.Collecting.Where(s => (s.MatchType == "manual" || s.MatchType == "exact_phone") && !string.IsNullOrEmpty(s.LinkedContactPhone) && !s.IsSyncedToMainDb).OrderBy(s => s.CustomOrder),
                 _ => _data.Collecting.Where(s => s.MatchType == "unlinked" || string.IsNullOrEmpty(s.MatchType)).OrderBy(s => s.CustomOrder)
             };
 
             if (!string.IsNullOrEmpty(q))
             {
-                src = src.Where(s =>
-                    ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q) >= 0 ||
-                    s.EffectivePhone.Contains(ArabicUtils.ToAsciiDigits(q), StringComparison.OrdinalIgnoreCase) ||
-                    s.LinkedContactName.Contains(q, StringComparison.OrdinalIgnoreCase));
+                src = src
+                    .Select(s => (s, sc: Math.Max(
+                        ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q),
+                        (s.EffectivePhone.Contains(ArabicUtils.ToAsciiDigits(q), StringComparison.OrdinalIgnoreCase) ||
+                         s.LinkedContactName.Contains(q, StringComparison.OrdinalIgnoreCase)) ? 500 : -1)))
+                    .Where(x => x.sc >= 0)
+                    .OrderByDescending(x => x.sc)
+                    .Select(x => x.s);
             }
 
             var items = src.Take(120).ToList();
@@ -336,10 +384,10 @@ public sealed partial class MainActivity
 
                 if (filterTab == "suggested")
                 {
-                    int sc = captured.MatchScore > 0 ? captured.MatchScore : 60;
-                    top.AddView(UiKit.Badge(this, Fmt($"تشابه {FmtN(sc)}%"), Color.Argb(40, 245, 158, 11), _theme.Warning, _theme.Warning));
+                    int sc = Math.Clamp(captured.MatchScore > 0 ? captured.MatchScore : 65, 0, 100);
+                    top.AddView(UiKit.Badge(this, Fmt($"\u200Fتشابه \u200E{FmtN(sc)}%"), Color.Argb(40, 245, 158, 11), _theme.Warning, _theme.Warning));
                 }
-                else if (filterTab == "matched")
+                else if (filterTab == "matched" || filterTab == "local_only")
                 {
                     bool inMain = captured.IsSyncedToMainDb;
                     top.AddView(UiKit.Badge(this,
@@ -357,7 +405,7 @@ public sealed partial class MainActivity
                 if (filterTab == "suggested")
                 {
                     card.AddView(UiKit.Label(this,
-                        Fmt($"المقترح من الهاتف: {captured.LinkedContactName}  —  📞 {captured.LinkedContactPhone}"),
+                        Fmt($"المقترح من الهاتف: {captured.LinkedContactName}\n📞 \u200E{captured.LinkedContactPhone}"),
                         _theme.Muted, 12f));
 
                     var btns = UiKit.HBox(this);
@@ -392,10 +440,10 @@ public sealed partial class MainActivity
 
                     card.AddView(btns);
                 }
-                else if (filterTab == "matched")
+                else if (filterTab == "matched" || filterTab == "local_only")
                 {
                     string cInfo = string.IsNullOrEmpty(captured.LinkedContactName) ? "من قاعدة البيانات" : captured.LinkedContactName;
-                    card.AddView(UiKit.Label(this, Fmt($"📞 {captured.EffectivePhone}  ({cInfo})"), _theme.Success, 12.5f, true));
+                    card.AddView(UiKit.Label(this, Fmt($"📞 \u200E{captured.EffectivePhone}\u200F  ({cInfo})"), _theme.Success, 12.5f, true));
 
                     var btns = UiKit.HBox(this);
                     var blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
@@ -487,7 +535,6 @@ public sealed partial class MainActivity
         Java.Lang.Runnable? deb = null;
         searchEt.TextChanged += (_, _) => ScheduleDebounced(ref deb, RenderItems, 160);
 
-        // Footer Bulk Buttons
         var scanBtn = UiKit.StyledBtn(this, "🔄 فحص ومطابقة", _theme.Primary, Color.White, 10, 12f);
         scanBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
         scanBtn.Click += (_, _) => _ = SyncContactsAsync(() => OpenContactsPage("suggested", replaceTop: true));
@@ -575,7 +622,6 @@ public sealed partial class MainActivity
             .Show();
     }
 
-    // ==================== FULL-SCREEN ADVANCED CUSTOM SORT PAGE ====================
     private void OpenCustomSortPage()
     {
         var ordered = _data.Collecting.OrderBy(s => s.CustomOrder).ThenBy(s => s.Id).ToList();
@@ -586,62 +632,130 @@ public sealed partial class MainActivity
 
         var page = CreateSubPageScaffold("الترتيب اليدوي المتطور", Fmt($"إجمالي المشتركين: {FmtN(ordered.Count)}"), out var bodyHost, out var footer);
 
-        // Search + Village Filter Row
+        var modeRow = UiKit.HBox(this);
+        var mrlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        mrlp.BottomMargin = UiKit.Dp(this, 6);
+        modeRow.LayoutParameters = mrlp;
+
+        var smartBtn = UiKit.StyledBtn(this, "🎯 ترتيب ذكي (الأول فالثاني...)", Color.ParseColor("#0D9488"), Color.White, 10, 12f);
+        smartBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.3f);
+        smartBtn.Click += (_, _) => OpenSmartSortPage(villageFilter);
+        modeRow.AddView(smartBtn);
+
+        var presetsBtn = UiKit.StyledBtn(this, "🎛️ أوضاع الترتيب", _theme.CardAlt, _theme.Text, 10, 12f);
+        presetsBtn.Background = UiKit.RoundedBg(this, _theme.CardAlt, 10, _theme.Border, 1);
+        var prlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.9f);
+        prlp.RightMargin = UiKit.Dp(this, 6);
+        presetsBtn.LayoutParameters = prlp;
+        modeRow.AddView(presetsBtn);
+        bodyHost.AddView(modeRow);
+
         var filterRow = UiKit.HBox(this);
         var searchEt = UiKit.Input(this, _theme, "🔍 بحث بالاسم أو الرقم...");
-        searchEt.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.35f);
+        searchEt.LayoutParameters = new LinearLayout.LayoutParams(0, UiKit.Dp(this, 44), 1.35f);
         filterRow.AddView(searchEt);
 
         var villages = new List<string> { "الكل" };
         villages.AddRange(_data.Villages);
         var villSp = UiKit.StyledSpinner(this, _theme, villages);
-        var vlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.85f);
+        var vlp = new LinearLayout.LayoutParams(0, UiKit.Dp(this, 44), 0.85f);
         vlp.RightMargin = UiKit.Dp(this, 6);
         villSp.LayoutParameters = vlp;
         filterRow.AddView(villSp);
         bodyHost.AddView(filterRow);
 
-        // Full-height list
         var lv = new ListView(this)
         {
-            DividerHeight = UiKit.Dp(this, 1),
-            FastScrollEnabled = true,
+            DividerHeight = 0,
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
         };
         var lvlp = (LinearLayout.LayoutParams)lv.LayoutParameters;
-        lvlp.TopMargin = UiKit.Dp(this, 8);
-        lvlp.BottomMargin = UiKit.Dp(this, 8);
+        lvlp.TopMargin = UiKit.Dp(this, 6);
+        lvlp.BottomMargin = UiKit.Dp(this, 6);
+        var sortAdapter = new CustomSortAdapter(this, _theme, ArabicDigits);
+        lv.Adapter = sortAdapter;
         bodyHost.AddView(lv);
 
-        List<CollectingRow> visible = new();
+        List<(CollectingRow Row, int GlobalPos)> visible = new();
         void RefreshList(bool scrollToSelected = false)
         {
+            var pos = CaptureScrollPos(lv);
             string q = (searchEt.Text ?? "").Trim();
-            visible = ordered.Where(s =>
-                (villageFilter == "الكل" || s.Village == villageFilter) &&
-                (string.IsNullOrEmpty(q) || ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q) >= 0)
-            ).ToList();
 
-            var labels = new List<string>(visible.Count);
-            int visSelIdx = -1;
-            for (int i = 0; i < visible.Count; i++)
+            var pairs = new List<(CollectingRow Row, int GlobalPos, int Score)>();
+            for (int i = 0; i < ordered.Count; i++)
             {
-                var s = visible[i];
-                int globalPos = ordered.IndexOf(s) + 1;
-                bool isSel = s.Id == selectedSubId;
-                if (isSel) visSelIdx = i;
-                labels.Add(Fmt($"{(isSel ? "▶ " : "")}{FmtN(globalPos)}. {s.Name} ({FmtN(s.Id)}) — {s.Village}"));
+                var s = ordered[i];
+                if (villageFilter != "الكل" && s.Village != villageFilter) continue;
+                int sc = 0;
+                if (!string.IsNullOrEmpty(q))
+                {
+                    sc = ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q);
+                    if (sc < 0) continue;
+                }
+                pairs.Add((s, i + 1, sc));
             }
-            lv.Adapter = UiKit.SimpleListAdapter(this, _theme, labels);
+
+            visible = string.IsNullOrEmpty(q)
+                ? pairs.Select(p => (p.Row, p.GlobalPos)).ToList()
+                : pairs.OrderByDescending(p => p.Score).ThenBy(p => p.GlobalPos).Select(p => (p.Row, p.GlobalPos)).ToList();
+
+            int visSelIdx = visible.FindIndex(v => v.Row.Id == selectedSubId);
+            sortAdapter.UpdateData(visible, selectedSubId);
+
             if (scrollToSelected && visSelIdx >= 0)
                 lv.SetSelection(Math.Max(0, visSelIdx - 2));
+            else
+                RestoreScrollPos(lv, pos);
         }
+
+        List<CollectingRow> BuildFromCurrentFilterOrder()
+        {
+            var list = ComputeFilteredCollectingList();
+            var inSet = new HashSet<int>(list.Select(x => x.Id));
+            foreach (var s in _data.Collecting)
+                if (!inSet.Contains(s.Id)) list.Add(s);
+            return list;
+        }
+
+        presetsBtn.Click += (_, _) =>
+        {
+            var modes = new[]
+            {
+                "ترتيب حسب رقم الاشتراك (تصاعدي)",
+                "ترتيب أبجدي حسب الاسم",
+                "ترتيب حسب المنطقة ثم رقم الاشتراك",
+                "ترتيب حسب المنطقة ثم الاسم",
+                "ترتيب حسب الفرز الحالي لشاشة التحصيل",
+                "عكس الترتيب الحالي"
+            };
+            UiKit.DialogBuilder(this, _theme)
+                .SetTitle("اختر وضع الترتيب")
+                .SetItems(modes, (_, e) =>
+                {
+                    ordered = e.Which switch
+                    {
+                        0 => ordered.OrderBy(s => s.Id).ToList(),
+                        1 => ordered.OrderBy(s => s.Name, StringComparer.CurrentCulture).ToList(),
+                        2 => ordered.OrderBy(s => s.Village, StringComparer.CurrentCulture).ThenBy(s => s.Id).ToList(),
+                        3 => ordered.OrderBy(s => s.Village, StringComparer.CurrentCulture).ThenBy(s => s.Name, StringComparer.CurrentCulture).ToList(),
+                        4 => BuildFromCurrentFilterOrder(),
+                        5 => ordered.AsEnumerable().Reverse().ToList(),
+                        _ => ordered
+                    };
+                    RefreshList(true);
+                    ShowToast("تم تطبيق وضع الترتيب — اضغط «حفظ الترتيب» للاعتماد");
+                })
+                .SetNegativeButton("إلغاء", (_, _) => { })
+                .Show();
+        };
 
         lv.ItemClick += (_, e) =>
         {
             if (e.Position >= 0 && e.Position < visible.Count)
             {
-                selectedSubId = visible[e.Position].Id;
+                selectedSubId = visible[e.Position].Row.Id;
                 RefreshList(false);
             }
         };
@@ -654,7 +768,6 @@ public sealed partial class MainActivity
         Java.Lang.Runnable? deb = null;
         searchEt.TextChanged += (_, _) => ScheduleDebounced(ref deb, () => RefreshList(false), 120);
 
-        // Quick Move Buttons Row: Top | Up | Down | Bottom
         var moveRow = UiKit.HBox(this);
         void MoveSelected(string mode, int jumpPos = 1)
         {
@@ -690,7 +803,6 @@ public sealed partial class MainActivity
         moveRow.AddView(MakeMoveBtn("⏬ الأخير", () => MoveSelected("bottom"), true));
         bodyHost.AddView(moveRow);
 
-        // Direct Jump Row
         var jumpRow = UiKit.HBox(this);
         var jlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         jlp.TopMargin = UiKit.Dp(this, 6);
@@ -718,24 +830,8 @@ public sealed partial class MainActivity
         jumpRow.AddView(jumpBtn);
         bodyHost.AddView(jumpRow);
 
-        // Footer: Apply Current Sort | Save Order
-        var applySortBtn = UiKit.StyledBtn(this, "📥 ترتيب حسب الفرز الحالي", _theme.CardAlt, _theme.Text, 10, 11.5f);
-        applySortBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        applySortBtn.Click += (_, _) =>
-        {
-            ordered = ComputeFilteredCollectingList();
-            var inSet = new HashSet<int>(ordered.Select(x => x.Id));
-            foreach (var s in _data.Collecting)
-                if (!inSet.Contains(s.Id)) ordered.Add(s);
-            RefreshList(true);
-            ShowToast("تم تطبيق ترتيب الفرز الحالي — اضغط «حفظ الترتيب» للتأكيد");
-        };
-        footer.AddView(applySortBtn);
-
-        var saveBtn = UiKit.StyledBtn(this, "💾 حفظ الترتيب", _theme.Success, Color.White, 10, 12.5f);
-        var svlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.1f);
-        svlp.RightMargin = UiKit.Dp(this, 6);
-        saveBtn.LayoutParameters = svlp;
+        var saveBtn = UiKit.StyledBtn(this, "💾 حفظ الترتيب", _theme.Success, Color.White, 10, 13f);
+        saveBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
         saveBtn.Click += (_, _) =>
         {
             var items = ordered.Select((s, idx) => new OrderUpdateItem { Id = s.Id, Order = idx + 1 }).ToList();
@@ -751,12 +847,215 @@ public sealed partial class MainActivity
         OpenSubPage(page);
     }
 
-    // ==================== FULL-SCREEN BACKUPS MANAGER PAGE ====================
+    private void OpenSmartSortPage(string initialVillage = "الكل")
+    {
+        string scopeVillage = initialVillage;
+        var allOrdered = _data.Collecting.OrderBy(s => s.CustomOrder).ThenBy(s => s.Id).ToList();
+        var pickedOrder = new List<CollectingRow>();
+        var remaining = new List<CollectingRow>();
+
+        void ResetScope(string village)
+        {
+            scopeVillage = village;
+            pickedOrder.Clear();
+            remaining = allOrdered
+                .Where(s => scopeVillage == "الكل" || s.Village == scopeVillage)
+                .ToList();
+        }
+        ResetScope(scopeVillage);
+
+        var page = CreateSubPageScaffold(
+            "الترتيب الذكي (خطوة بخطوة)",
+            "اضغط على المشترك الأول ثم الثاني وهكذا بالترتيب",
+            out var bodyHost,
+            out var footer);
+
+        var promptCard = UiKit.Card(this, _theme, 10, 8);
+        promptCard.Background = UiKit.RoundedBg(this,
+            Color.Argb(_theme.IsDark ? 55 : 24, _theme.Primary.R, _theme.Primary.G, _theme.Primary.B),
+            12, _theme.Primary, 2);
+        var stepTitleTv = UiKit.Label(this, "", _theme.Text, 15.5f, true, GravityFlags.Center);
+        var stepSubTv = UiKit.Label(this, "", _theme.Muted, 12f, false, GravityFlags.Center);
+        promptCard.AddView(stepTitleTv);
+        promptCard.AddView(stepSubTv);
+        bodyHost.AddView(promptCard);
+
+        var filterRow = UiKit.HBox(this);
+        var searchEt = UiKit.Input(this, _theme, "🔍 ابحث لاختيار المشترك التالي...");
+        searchEt.LayoutParameters = new LinearLayout.LayoutParams(0, UiKit.Dp(this, 44), 1.35f);
+        filterRow.AddView(searchEt);
+
+        var villages = new List<string> { "الكل" };
+        villages.AddRange(_data.Villages);
+        var villSp = UiKit.StyledSpinner(this, _theme, villages);
+        int initVIdx = Math.Max(0, villages.IndexOf(scopeVillage));
+        villSp.SetSelection(initVIdx, false);
+        var vlp = new LinearLayout.LayoutParams(0, UiKit.Dp(this, 44), 0.85f);
+        vlp.RightMargin = UiKit.Dp(this, 6);
+        villSp.LayoutParameters = vlp;
+        filterRow.AddView(villSp);
+        bodyHost.AddView(filterRow);
+
+        var lv = new ListView(this)
+        {
+            DividerHeight = UiKit.Dp(this, 1),
+            FastScrollEnabled = _data.Settings.EnableFastScroll,
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
+        };
+        var lvlp = (LinearLayout.LayoutParams)lv.LayoutParameters;
+        lvlp.TopMargin = UiKit.Dp(this, 8);
+        bodyHost.AddView(lv);
+
+        List<CollectingRow> visibleRem = new();
+        Button undoBtn = null!;
+        Button viewPickedBtn = null!;
+        Button saveSmartBtn = null!;
+
+        void RefreshSmartUi()
+        {
+            int nextNum = pickedOrder.Count + 1;
+            int totalScope = pickedOrder.Count + remaining.Count;
+            if (remaining.Count == 0)
+            {
+                stepTitleTv.Text = Fmt($"✅ اكتمل الترتيب! ({FmtN(pickedOrder.Count)} مشترك)");
+                stepSubTv.Text = "اضغط «حفظ الترتيب» لاعتماد الترتيب الجديد";
+            }
+            else
+            {
+                string lastTxt = pickedOrder.Count > 0 ? $" | السابق (#{FmtN(pickedOrder.Count)}): {pickedOrder[^1].Name}" : "";
+                stepTitleTv.Text = Fmt($"اختر المشترك رقم {FmtN(nextNum)}");
+                stepSubTv.Text = Fmt($"تم ترتيب {FmtN(pickedOrder.Count)} من {FmtN(totalScope)}{lastTxt}");
+            }
+
+            string q = (searchEt.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(q))
+                visibleRem = remaining.ToList();
+            else
+                visibleRem = remaining
+                    .Select(s => (s, sc: ArabicUtils.SearchMatchScore(s.IdStr, s.NormName, q)))
+                    .Where(x => x.sc >= 0)
+                    .OrderByDescending(x => x.sc)
+                    .Select(x => x.s)
+                    .ToList();
+
+            var labels = visibleRem.Select(s => Fmt($"{FmtN(s.Id)} - {s.Name} ({s.Village})")).ToList();
+            lv.Adapter = UiKit.SimpleListAdapter(this, _theme, labels);
+
+            if (undoBtn != null) undoBtn.Enabled = pickedOrder.Count > 0;
+            if (viewPickedBtn != null) viewPickedBtn.Text = Fmt($"👁️ المرتبين ({FmtN(pickedOrder.Count)})");
+            if (saveSmartBtn != null) saveSmartBtn.Enabled = pickedOrder.Count > 0;
+        }
+
+        lv.ItemClick += (_, e) =>
+        {
+            if (e.Position >= 0 && e.Position < visibleRem.Count)
+            {
+                var chosen = visibleRem[e.Position];
+                remaining.Remove(chosen);
+                pickedOrder.Add(chosen);
+                searchEt.Text = "";
+                RefreshSmartUi();
+            }
+        };
+
+        villSp.ItemSelected += (_, e) =>
+        {
+            string v = villages[Math.Clamp(e.Position, 0, villages.Count - 1)];
+            if (v != scopeVillage)
+            {
+                ResetScope(v);
+                searchEt.Text = "";
+                RefreshSmartUi();
+            }
+        };
+
+        Java.Lang.Runnable? deb = null;
+        searchEt.TextChanged += (_, _) => ScheduleDebounced(ref deb, RefreshSmartUi, 100);
+
+        undoBtn = UiKit.StyledBtn(this, "↩️ تراجع", _theme.CardAlt, _theme.Text, 10, 12f);
+        undoBtn.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+        undoBtn.Click += (_, _) =>
+        {
+            if (pickedOrder.Count == 0) return;
+            var last = pickedOrder[^1];
+            pickedOrder.RemoveAt(pickedOrder.Count - 1);
+            remaining.Insert(0, last);
+            RefreshSmartUi();
+        };
+        footer.AddView(undoBtn);
+
+        viewPickedBtn = UiKit.StyledBtn(this, "👁️ المرتبين (0)", _theme.Primary, Color.White, 10, 11.5f);
+        var vplp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
+        vplp.RightMargin = UiKit.Dp(this, 6);
+        viewPickedBtn.LayoutParameters = vplp;
+        viewPickedBtn.Click += (_, _) =>
+        {
+            if (pickedOrder.Count == 0) { ShowToast("لم يتم اختيار أي مشترك بعد"); return; }
+            var itemsTxt = pickedOrder.Select((s, i) => Fmt($"{FmtN(i + 1)}. {s.Name} ({FmtN(s.Id)})")).ToArray();
+            UiKit.DialogBuilder(this, _theme)
+                .SetTitle("المشتركون المرتبون (اضغط لإرجاعه)")
+                .SetItems(itemsTxt, (_, ev) =>
+                {
+                    if (ev.Which >= 0 && ev.Which < pickedOrder.Count)
+                    {
+                        var removed = pickedOrder[ev.Which];
+                        pickedOrder.RemoveAt(ev.Which);
+                        remaining.Insert(0, removed);
+                        RefreshSmartUi();
+                        ShowToast($"تم إرجاع {removed.Name} إلى القائمة");
+                    }
+                })
+                .SetNegativeButton("إغلاق", (_, _) => { })
+                .Show();
+        };
+        footer.AddView(viewPickedBtn);
+
+        saveSmartBtn = UiKit.StyledBtn(this, "💾 حفظ الترتيب", _theme.Success, Color.White, 10, 12f);
+        var sslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.1f);
+        sslp.RightMargin = UiKit.Dp(this, 6);
+        saveSmartBtn.LayoutParameters = sslp;
+        saveSmartBtn.Click += (_, _) =>
+        {
+            var finalOrdered = new List<CollectingRow>();
+            if (scopeVillage == "الكل")
+            {
+                finalOrdered.AddRange(pickedOrder);
+                finalOrdered.AddRange(remaining);
+            }
+            else
+            {
+                var villageNew = new Queue<CollectingRow>(pickedOrder.Concat(remaining));
+                foreach (var s in allOrdered)
+                {
+                    if (s.Village == scopeVillage && villageNew.Count > 0)
+                        finalOrdered.Add(villageNew.Dequeue());
+                    else
+                        finalOrdered.Add(s);
+                }
+                while (villageNew.Count > 0) finalOrdered.Add(villageNew.Dequeue());
+            }
+
+            var updates = finalOrdered.Select((s, idx) => new OrderUpdateItem { Id = s.Id, Order = idx + 1 }).ToList();
+            RunBackgroundTask("جاري حفظ الترتيب الذكي...", () =>
+            {
+                _db.SaveCustomOrders(updates);
+                return (true, $"تم حفظ الترتيب الجديد ({pickedOrder.Count} مشترك مرتب) بنجاح");
+            }, () =>
+            {
+                CloseSubPage();
+                CloseSubPage();
+            });
+        };
+        footer.AddView(saveSmartBtn);
+
+        RefreshSmartUi();
+        OpenSubPage(page);
+    }
+
     private void OpenBackupsPage(string filterType = "all", bool replaceTop = false)
     {
         var page = CreateSubPageScaffold("النسخ الاحتياطية والاسترجاع", "معاينة واسترجاع وحذف نسخ fatoraty.db و local_extra.db", out var bodyHost, out var footer);
 
-        // Filter Chips
         var chipsRow = UiKit.HBox(this);
         var clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         clp.BottomMargin = UiKit.Dp(this, 8);
@@ -873,28 +1172,35 @@ public sealed partial class MainActivity
                             .SetMessage($"هل تريد استرجاع {kindLabel} من النسخة:\n{cap.FileName}؟")
                             .SetPositiveButton("استرجاع الآن", (_, _) =>
                             {
-                                RunBackgroundTask("جاري استرجاع النسخة...", () =>
+                                if (cap.IsLocalExtra)
                                 {
-                                    if (cap.IsExternalDownload)
+                                    RunBackgroundTask("جاري استرجاع النسخة المحلية...", () =>
                                     {
-                                        var cp = BackupStorageHelper.CopyExternalBackupToTemp(this, cap);
-                                        if (!cp.Ok) return (false, cp.TempPathOrError);
-                                        try
+                                        if (cap.IsExternalDownload)
                                         {
-                                            return cap.IsLocalExtra
-                                                ? _db.RestoreExtraDatabaseFromFile(cp.TempPathOrError)
-                                                : _db.RestoreMainDatabaseFromFile(cp.TempPathOrError);
+                                            var cp = BackupStorageHelper.CopyExternalBackupToTemp(this, cap);
+                                            if (!cp.Ok) return (false, cp.TempPathOrError);
+                                            try { return _db.RestoreExtraDatabaseFromFile(cp.TempPathOrError); }
+                                            finally { try { File.Delete(cp.TempPathOrError); } catch { } }
                                         }
-                                        finally { try { File.Delete(cp.TempPathOrError); } catch { } }
-                                    }
-                                    else
-                                    {
                                         string full = System.IO.Path.Combine(_db.BackupsDir, System.IO.Path.GetFileName(cap.FileName));
-                                        return cap.IsLocalExtra
-                                            ? _db.RestoreExtraDatabaseFromFile(full)
-                                            : _db.RestoreBackupByName(cap.FileName);
-                                    }
-                                }, () => CloseSubPage());
+                                        return _db.RestoreExtraDatabaseFromFile(full);
+                                    }, () => CloseSubPage());
+                                }
+                                else
+                                {
+                                    RunRestoreMainDbTask("جاري استرجاع قاعدة البيانات...", () =>
+                                    {
+                                        if (cap.IsExternalDownload)
+                                        {
+                                            var cp = BackupStorageHelper.CopyExternalBackupToTemp(this, cap);
+                                            if (!cp.Ok) return new RestoreDbResult { Ok = false, Message = cp.TempPathOrError };
+                                            try { return _db.RestoreMainDatabaseFromFile(cp.TempPathOrError); }
+                                            finally { try { File.Delete(cp.TempPathOrError); } catch { } }
+                                        }
+                                        return _db.RestoreBackupByName(cap.FileName);
+                                    }, () => CloseSubPage());
+                                }
                             })
                             .SetNegativeButton("إلغاء", (_, _) => { })
                             .Show();
@@ -927,7 +1233,6 @@ public sealed partial class MainActivity
         });
     }
 
-    // ==================== FULL-SCREEN ADVANCED ARCHIVE PAGE ====================
     private void OpenArchivePage(bool replaceTop = false)
     {
         var page = CreateSubPageScaffold("أرشفة الشهور السابقة", Fmt($"الدورة الحالية: {_data.CycleMonth} / {_data.CycleYear}"), out var bodyHost, out var footer);
@@ -940,57 +1245,33 @@ public sealed partial class MainActivity
         var content = UiKit.VBox(this);
 
         var optCard = UiKit.Card(this, _theme, 12, 10);
-        optCard.AddView(UiKit.Label(this, "📦 خيارات أرشفة الدورة الحالية", _theme.Text, 14f, true));
+        optCard.AddView(UiKit.Label(this, "📦 حفظ واستيراد أرشيف الشهور", _theme.Text, 14f, true));
+        optCard.AddView(UiKit.Label(this, "تحفظ الأرشفة نسخة كاملة من قيم الشهر الحالي دون تعديلها أو تصفيرها، وتُرتّب الشهور تلقائياً حسب التاريخ.", _theme.Muted, 11.5f));
 
-        var clrPaySw = MakeSwitchRow(optCard, "تصفير مبالغ التحصيل بعد الأرشفة", false);
-        var clrReadSw = MakeSwitchRow(optCard, "ترحيل القراءات الحالية لتصبح قراءات سابقة", false);
-
-        var nextRow = UiKit.HBox(this);
-        var nrlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        nrlp.TopMargin = UiKit.Dp(this, 10);
-        nextRow.LayoutParameters = nrlp;
-
-        var nextMonthEt = UiKit.Input(this, _theme, "الشهر التالي (اختياري)");
-        nextMonthEt.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        nextRow.AddView(nextMonthEt);
-
-        var nextYearEt = UiKit.Input(this, _theme, "السنة التالية", InputTypes.ClassNumber);
-        var nylp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-        nylp.RightMargin = UiKit.Dp(this, 6);
-        nextYearEt.LayoutParameters = nylp;
-        nextYearEt.Text = _data.CycleYear.ToString();
-        nextRow.AddView(nextYearEt);
-        optCard.AddView(nextRow);
-
-        AddActionButton(optCard, "📦 تنفيذ أرشفة الدورة الحالية الآن", _theme.Primary, () =>
+        AddActionButton(optCard, "📦 حفظ الدورة الحالية في الأرشيف الآن", _theme.Primary, () =>
         {
-            int.TryParse(ArabicUtils.ToAsciiDigits(nextYearEt.Text ?? "").Trim(), out int ny);
-            var req = new ArchiveActionRequest
-            {
-                ClearCurrentPayments = clrPaySw.Checked,
-                ClearCurrentReadings = clrReadSw.Checked,
-                NextMonth = nextMonthEt.Text?.Trim() ?? "",
-                NextYear = ny
-            };
             RunBackgroundTask("جاري أرشفة الدورة الحالية...",
-                () => _db.ArchiveCurrentMonth(req),
+                () => _db.ArchiveCurrentMonth(),
                 () => OpenArchivePage(replaceTop: true));
         });
 
         AddActionButton(optCard, "📥 استيراد ملف شهر سابق للأرشيف فقط", _theme.Success, () => LaunchDbPicker(true));
         content.AddView(optCard);
 
-        // Archived Months List
-        var listCard = UiKit.Card(this, _theme, 12, 10);
-        listCard.AddView(UiKit.Label(this, Fmt($"🗂️ الشهور المؤرشفة ({FmtN(_data.Archives.Count)})"), _theme.Text, 14f, true));
+        var sortedArchives = _data.Archives
+            .OrderByDescending(a => ArabicUtils.CycleSortKey(a.Year, a.Month))
+            .ToList();
 
-        if (_data.Archives.Count == 0)
+        var listCard = UiKit.Card(this, _theme, 12, 10);
+        listCard.AddView(UiKit.Label(this, Fmt($"🗂️ الشهور المؤرشفة ({FmtN(sortedArchives.Count)})"), _theme.Text, 14f, true));
+
+        if (sortedArchives.Count == 0)
         {
             listCard.AddView(UiKit.Label(this, "لا توجد شهور مؤرشفة بعد.", _theme.Muted, 12.5f));
         }
         else
         {
-            foreach (var arch in _data.Archives)
+            foreach (var arch in sortedArchives)
             {
                 var cap = arch;
                 var row = UiKit.HBox(this, 6);
@@ -1035,7 +1316,6 @@ public sealed partial class MainActivity
         OpenSubPage(page, replaceTop);
     }
 
-    // ==================== FULL-SCREEN TEMPLATES PAGE ====================
     private void OpenTemplatesPage()
     {
         var page = CreateSubPageScaffold("قوالب رسائل واتساب / SMS", "المتغيرات: {الاسم} {رقم_المشترك} {الدورة} {قيمة_الفاتورة} {المحصل} {المتبقي}", out var bodyHost, out var footer);

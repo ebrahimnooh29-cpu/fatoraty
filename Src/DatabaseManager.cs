@@ -150,6 +150,20 @@ public sealed class DatabaseManager
                 note TEXT DEFAULT '',
                 created_at TEXT DEFAULT ''
             )");
+
+            db.ExecSQL(@"CREATE TABLE IF NOT EXISTS cycle_settlements (
+                yearsl INTEGER NOT NULL,
+                mon_namesl TEXT NOT NULL,
+                idsl INTEGER NOT NULL,
+                sub_name TEXT DEFAULT '',
+                village TEXT DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'مفصول',
+                amount INTEGER NOT NULL DEFAULT 0,
+                note TEXT DEFAULT '',
+                created_at TEXT DEFAULT '',
+                PRIMARY KEY (yearsl, mon_namesl, idsl)
+            )");
+
             db.ExecSQL(@"CREATE TABLE IF NOT EXISTS archive_months (
                 archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 yearsl INTEGER,
@@ -220,6 +234,7 @@ public sealed class DatabaseManager
                 case "supervisor_phones": s.SupervisorPhones = v; break;
                 case "arabic_digits": s.ArabicDigits = v == "1"; break;
                 case "allow_edit_data": s.AllowEditData = v == "1"; break;
+                case "enable_fast_scroll": s.EnableFastScroll = v == "1"; break;
             }
         }
         return s;
@@ -251,6 +266,7 @@ public sealed class DatabaseManager
                 Set("supervisor_phones", s.SupervisorPhones);
                 Set("arabic_digits", s.ArabicDigits ? "1" : "0");
                 Set("allow_edit_data", s.AllowEditData ? "1" : "0");
+                Set("enable_fast_scroll", s.EnableFastScroll ? "1" : "0");
                 db.SetTransactionSuccessful();
             }
             finally { db.EndTransaction(); }
@@ -263,7 +279,7 @@ public sealed class DatabaseManager
         using var c = extraDb.RawQuery("SELECT idsl, custom_order, local_note, linked_contact_name, linked_contact_phone, match_type, match_score FROM subscriber_extras", null);
         while (c.MoveToNext())
         {
-            map[c.GetInt(0)] = (SafeInt(c, 1), SafeStr(c, 2), SafeStr(c, 3), SafeStr(c, 4), SafeStr(c, 5), SafeInt(c, 6));
+            map[c.GetInt(0)] = (SafeInt(c, 1), SafeStr(c, 2), SafeStr(c, 3), SafeStr(c, 4), SafeStr(c, 5), Math.Clamp(SafeInt(c, 6), 0, 100));
         }
         return map;
     }
@@ -271,27 +287,114 @@ public sealed class DatabaseManager
     private static Dictionary<int, List<int>> LoadHistoricalUsagesMap(SQLiteDatabase extraDb)
     {
         var map = new Dictionary<int, List<int>>();
-        var seen = new HashSet<(int SubId, int CycleKey)>();
+        var rawRecords = new List<(int SubId, int CycleKey, int Usage)>();
         using var c = extraDb.RawQuery(
-            "SELECT idsl, yearsl, mon_namesl, now_vsl, nullv FROM archive_reading WHERE nullv IS NOT NULL ORDER BY archive_id DESC",
+            "SELECT idsl, yearsl, mon_namesl, now_vsl, nullv FROM archive_reading WHERE nullv IS NOT NULL",
             null);
         while (c.MoveToNext())
         {
             int sid = SafeInt(c, 0);
-            int ck = CycleKey(SafeInt(c, 1).ToString(), SafeStr(c, 2));
-            if (ck > 0 && !seen.Add((sid, ck))) continue;
+            int ck = ArabicUtils.CycleSortKey(SafeInt(c, 1), SafeStr(c, 2));
             int prev = SafeInt(c, 3);
             int cur = SafeInt(c, 4);
             if (cur < prev) continue;
-            int usage = cur - prev;
-            if (!map.TryGetValue(sid, out var list))
+            rawRecords.Add((sid, ck, cur - prev));
+        }
+
+        var seen = new HashSet<(int SubId, int CycleKey)>();
+        foreach (var rec in rawRecords.OrderByDescending(r => r.CycleKey))
+        {
+            if (rec.CycleKey > 0 && !seen.Add((rec.SubId, rec.CycleKey))) continue;
+            if (!map.TryGetValue(rec.SubId, out var list))
             {
                 list = new List<int>();
-                map[sid] = list;
+                map[rec.SubId] = list;
             }
-            if (list.Count < 12) list.Add(usage);
+            if (list.Count < 12) list.Add(rec.Usage);
         }
         return map;
+    }
+
+    private static int ResolveSyncedSettlementAmount(CollectingRow col)
+    {
+        if (col.Paid > 0) return Math.Max(0, col.Remaining);
+        return Math.Max(0, col.Remaining > 0 ? col.Remaining : col.Bill);
+    }
+
+    private List<SettlementEntry> SyncAndLoadSettlementsInternal(
+        SQLiteDatabase extraDb,
+        List<CollectingRow> collecting,
+        int cycleYear,
+        string cycleMonth)
+    {
+        var colMap = collecting.ToDictionary(x => x.Id);
+        var list = new List<SettlementEntry>();
+
+        using (var c = extraDb.RawQuery("SELECT idsl, sub_name, village, kind, amount, note, created_at FROM settlement_entries ORDER BY rowid DESC", null))
+        {
+            while (c.MoveToNext())
+            {
+                int id = SafeInt(c, 0);
+                string nm = SafeStr(c, 1);
+                string vl = SafeStr(c, 2);
+                string kd = SafeStr(c, 3) == "تسوية" ? "تسوية" : "مفصول";
+                int amt = SafeInt(c, 4);
+                string nt = SafeStr(c, 5);
+                string dt = SafeStr(c, 6);
+
+                if (colMap.TryGetValue(id, out var col))
+                {
+                    if (!string.IsNullOrEmpty(col.Name)) nm = col.Name;
+                    if (!string.IsNullOrEmpty(col.Village)) vl = col.Village;
+                    amt = ResolveSyncedSettlementAmount(col);
+                }
+
+                list.Add(new SettlementEntry
+                {
+                    SubscriberId = id,
+                    Name = nm,
+                    Village = vl,
+                    Kind = kd,
+                    Amount = amt,
+                    Note = nt,
+                    CreatedAt = dt,
+                    Year = cycleYear,
+                    Month = cycleMonth
+                });
+            }
+        }
+
+        if (list.Count > 0 && cycleYear > 0 && !string.IsNullOrEmpty(cycleMonth))
+        {
+            extraDb.BeginTransaction();
+            try
+            {
+                foreach (var s in list)
+                {
+                    using var cv = new ContentValues();
+                    cv.Put("sub_name", s.Name);
+                    cv.Put("village", s.Village);
+                    cv.Put("amount", s.Amount);
+                    extraDb.Update("settlement_entries", cv, "idsl = ?", new[] { s.SubscriberId.ToString() });
+
+                    using var cvCycle = new ContentValues();
+                    cvCycle.Put("yearsl", cycleYear);
+                    cvCycle.Put("mon_namesl", cycleMonth);
+                    cvCycle.Put("idsl", s.SubscriberId);
+                    cvCycle.Put("sub_name", s.Name);
+                    cvCycle.Put("village", s.Village);
+                    cvCycle.Put("kind", s.Kind);
+                    cvCycle.Put("amount", s.Amount);
+                    cvCycle.Put("note", s.Note);
+                    cvCycle.Put("created_at", s.CreatedAt);
+                    extraDb.InsertWithOnConflict("cycle_settlements", null, cvCycle, Conflict.Replace);
+                }
+                extraDb.SetTransactionSuccessful();
+            }
+            finally { extraDb.EndTransaction(); }
+        }
+
+        return list;
     }
 
     public BootstrapPayload GetBootstrapData()
@@ -411,7 +514,7 @@ public sealed class DatabaseManager
                         MatchType = (!string.IsNullOrEmpty(ex.MatchType) && ex.MatchType != "unlinked")
                             ? ex.MatchType
                             : (ArabicUtils.IsValidPhone(dbPhone) ? "db_only" : "unlinked"),
-                        MatchScore = ex.Score,
+                        MatchScore = Math.Clamp(ex.Score, 0, 100),
                         PrevReading = rm.Prev,
                         CurrentReading = rm.Cur,
                         NormName = ArabicUtils.NormalizeArabicName(name),
@@ -463,72 +566,77 @@ public sealed class DatabaseManager
             if (payload.CycleYear == 0) payload.CycleYear = DateTime.Now.Year;
             if (string.IsNullOrEmpty(payload.CycleMonth)) payload.CycleMonth = DateTime.Now.Month.ToString();
             payload.Villages = villageSet.OrderBy(v => v).ToList();
-            payload.Settlements = LoadSettlementsInternal(extraDb, payload.Collecting);
+            payload.Settlements = SyncAndLoadSettlementsInternal(extraDb, payload.Collecting, payload.CycleYear, payload.CycleMonth);
             payload.Archives = LoadArchivesInternal(extraDb);
             payload.Backups = LoadBackupsInternal(extraDb);
             return payload;
         }
     }
 
-    private List<SettlementEntry> LoadSettlementsInternal(SQLiteDatabase extraDb, List<CollectingRow>? collecting = null)
-    {
-        var map = collecting?.ToDictionary(x => x.Id) ?? new Dictionary<int, CollectingRow>();
-        var list = new List<SettlementEntry>();
-        using var c = extraDb.RawQuery("SELECT idsl, sub_name, village, kind, amount, note, created_at FROM settlement_entries ORDER BY rowid DESC", null);
-        while (c.MoveToNext())
-        {
-            int id = SafeInt(c, 0);
-            string nm = SafeStr(c, 1);
-            string vl = SafeStr(c, 2);
-            if (map.TryGetValue(id, out var col))
-            {
-                if (!string.IsNullOrEmpty(col.Name)) nm = col.Name;
-                if (!string.IsNullOrEmpty(col.Village)) vl = col.Village;
-            }
-            list.Add(new SettlementEntry
-            {
-                SubscriberId = id,
-                Name = nm,
-                Village = vl,
-                Kind = SafeStr(c, 3) == "تسوية" ? "تسوية" : "مفصول",
-                Amount = SafeInt(c, 4),
-                Note = SafeStr(c, 5),
-                CreatedAt = SafeStr(c, 6)
-            });
-        }
-        return list;
-    }
-
-    public (bool Ok, string Message) UpsertSettlement(SettlementEntry entry)
+    public (bool Ok, string Message) UpsertSettlement(SettlementEntry entry, int cycleYear, string cycleMonth)
     {
         lock (_lock)
         {
             if (entry.SubscriberId <= 0) return (false, "يرجى اختيار مشترك صحيح");
-            if (entry.Amount < 0) return (false, "المبلغ لا يمكن أن يكون سالباً");
             string kind = entry.Kind == "تسوية" ? "تسوية" : "مفصول";
 
+            int syncedAmount = Math.Max(0, entry.Amount);
+            string subName = entry.Name ?? "";
+            string village = entry.Village ?? "";
+            using (var mainDb = OpenDb(MainDbPath))
+            using (var c = mainDb.RawQuery(
+                "SELECT namesl, vill, arearssl, nullv, dev FROM customers_collecting WHERE idsl = ? LIMIT 1",
+                new[] { entry.SubscriberId.ToString() }))
+            {
+                if (c.MoveToFirst())
+                {
+                    subName = SafeStr(c, 0).Trim();
+                    village = SafeStr(c, 1).Trim();
+                    int bill = SafeInt(c, 2);
+                    int paid = c.IsNull(3) ? 0 : c.GetInt(3);
+                    int rem = c.IsNull(4) ? Math.Max(0, bill - paid) : c.GetInt(4);
+                    syncedAmount = paid > 0 ? Math.Max(0, rem) : Math.Max(0, rem > 0 ? rem : bill);
+                }
+            }
+
+            string nowStr = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
             using var extraDb = OpenDb(ExtraDbPath);
             extraDb.BeginTransaction();
             try
             {
                 using var cv = new ContentValues();
                 cv.Put("idsl", entry.SubscriberId);
-                cv.Put("sub_name", entry.Name ?? "");
-                cv.Put("village", entry.Village ?? "");
+                cv.Put("sub_name", subName);
+                cv.Put("village", village);
                 cv.Put("kind", kind);
-                cv.Put("amount", entry.Amount);
+                cv.Put("amount", syncedAmount);
                 cv.Put("note", entry.Note ?? "");
-                cv.Put("created_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
+                cv.Put("created_at", nowStr);
                 extraDb.InsertWithOnConflict("settlement_entries", null, cv, Conflict.Replace);
+
+                if (cycleYear > 0 && !string.IsNullOrEmpty(cycleMonth))
+                {
+                    using var cvCycle = new ContentValues();
+                    cvCycle.Put("yearsl", cycleYear);
+                    cvCycle.Put("mon_namesl", cycleMonth);
+                    cvCycle.Put("idsl", entry.SubscriberId);
+                    cvCycle.Put("sub_name", subName);
+                    cvCycle.Put("village", village);
+                    cvCycle.Put("kind", kind);
+                    cvCycle.Put("amount", syncedAmount);
+                    cvCycle.Put("note", entry.Note ?? "");
+                    cvCycle.Put("created_at", nowStr);
+                    extraDb.InsertWithOnConflict("cycle_settlements", null, cvCycle, Conflict.Replace);
+                }
                 extraDb.SetTransactionSuccessful();
             }
             finally { extraDb.EndTransaction(); }
 
-            return (true, $"تم حفظ المشترك ضمن قائمة ({kind}) محلياً");
+            return (true, $"تم حفظ المشترك ضمن قائمة ({kind}) وتحديث مبلغه تلقائياً");
         }
     }
 
-    public (bool Ok, string Message) DeleteSettlement(int subscriberId)
+    public (bool Ok, string Message) DeleteSettlement(int subscriberId, int cycleYear, string cycleMonth)
     {
         lock (_lock)
         {
@@ -537,10 +645,15 @@ public sealed class DatabaseManager
             try
             {
                 extraDb.Delete("settlement_entries", "idsl = ?", new[] { subscriberId.ToString() });
+                if (cycleYear > 0 && !string.IsNullOrEmpty(cycleMonth))
+                {
+                    extraDb.Delete("cycle_settlements", "yearsl = ? AND mon_namesl = ? AND idsl = ?",
+                        new[] { cycleYear.ToString(), cycleMonth, subscriberId.ToString() });
+                }
                 extraDb.SetTransactionSuccessful();
             }
             finally { extraDb.EndTransaction(); }
-            return (true, "تمت الإزالة من قائمة المفصولين والتسوية");
+            return (true, "تمت إزالة المشترك من القائمة الحالية (مع حفظ تاريخه في الشهور السابقة)");
         }
     }
 
@@ -548,12 +661,12 @@ public sealed class DatabaseManager
     {
         var list = new List<ArchiveMonthSummary>();
         using var c = extraDb.RawQuery(
-            "SELECT archive_id, yearsl, mon_namesl, archived_at, subscriber_count, active_count, total_bill, total_collected FROM archive_months ORDER BY archive_id DESC",
+            "SELECT archive_id, yearsl, mon_namesl, archived_at, subscriber_count, active_count, total_bill, total_collected FROM archive_months",
             null);
         while (c.MoveToNext())
         {
             int y = SafeInt(c, 1);
-            string m = SafeStr(c, 2);
+            string m = SafeStr(c, 2).Trim();
             list.Add(new ArchiveMonthSummary
             {
                 ArchiveId = SafeInt(c, 0),
@@ -567,7 +680,10 @@ public sealed class DatabaseManager
                 Label = $"دورة {m} - {y}"
             });
         }
-        return list;
+        return list
+            .OrderByDescending(a => ArabicUtils.CycleSortKey(a.Year, a.Month))
+            .ThenByDescending(a => a.ArchiveId)
+            .ToList();
     }
 
     private List<BackupEntry> LoadBackupsInternal(SQLiteDatabase extraDb)
@@ -696,13 +812,13 @@ public sealed class DatabaseManager
         }
     }
 
-    public (bool Ok, string Message) RecordPayment(PayRequest req)
+    public (bool Ok, string Message, int NewPaid, int NewRemaining, string Timestamp) RecordPayment(PayRequest req)
     {
         lock (_lock)
         {
             var settings = GetSettingsInternal();
             if (!settings.AllowEditData)
-                return (false, "وضع الإدخال والتعديل مغلق حالياً من الإعدادات");
+                return (false, "وضع الإدخال والتعديل مغلق حالياً من الإعدادات", 0, 0, "");
 
             using var mainDb = OpenDb(MainDbPath);
             using var extraDb = OpenDb(ExtraDbPath);
@@ -728,13 +844,11 @@ public sealed class DatabaseManager
                 }
             }
 
-            if (!found) return (false, "المشترك غير موجود في كشف التحصيل");
-            if (prevPaid > 0)
-                return (false, "المبلغ المتحصل مقفل بعد إدخاله ولا يمكن تعديله من التطبيق (التعديل للمسؤول فقط)");
+            if (!found) return (false, "المشترك غير موجود في كشف التحصيل", 0, 0, "");
             if (req.AmountAdded <= 0)
-                return (false, "يرجى إدخال مبلغ تحصيل أكبر من صفر");
+                return (false, "يرجى إدخال مبلغ تحصيل أكبر من صفر", prevPaid, Math.Max(0, bill - prevPaid), "");
 
-            int newTotalPaid = req.AmountAdded;
+            int newTotalPaid = prevPaid + req.AmountAdded;
             int newDev = bill - newTotalPaid;
             DateTime now = DateTime.Now;
             string ts = GetUniqueTimestamp(mainDb, now);
@@ -754,7 +868,7 @@ public sealed class DatabaseManager
                 cvTx.Put("yearsl", year.ToString());
                 cvTx.Put("mon_namesl", month);
                 cvTx.Put("mot_nosl", collectorNo);
-                cvTx.Put("nullv", newTotalPaid.ToString());
+                cvTx.Put("nullv", req.AmountAdded.ToString());
                 cvTx.Put("date", ts);
                 mainDb.InsertOrThrow("customers_collecting_bydate", null, cvTx);
 
@@ -768,7 +882,10 @@ public sealed class DatabaseManager
             finally { mainDb.EndTransaction(); }
 
             if (req.Note != null) SaveLocalNoteInternal(extraDb, req.Id, req.Note);
-            return (true, $"تم حفظ المبلغ وقفل التحصيل لـ {name}");
+            string msg = prevPaid > 0
+                ? $"تمت إضافة {req.AmountAdded} فوق السابق ليصبح إجمالي المحصل {newTotalPaid} لـ {name}"
+                : $"تم حفظ المبلغ ({newTotalPaid}) لـ {name}";
+            return (true, msg, newTotalPaid, newDev, ts);
         }
     }
 
@@ -784,14 +901,14 @@ public sealed class DatabaseManager
     private static string GetUniqueTimestamp(SQLiteDatabase mainDb, DateTime start)
     {
         DateTime candidate = start;
-        for (int i = 0; i < 60; i++)
+        for (int i = 0; i < 120; i++)
         {
             string ts = ArabicUtils.FormatArabicTimestamp(candidate);
             using var c = mainDb.RawQuery("SELECT 1 FROM customers_collecting_bydate WHERE date = ? LIMIT 1", new[] { ts });
             if (!c.MoveToFirst()) return ts;
             candidate = candidate.AddSeconds(1);
         }
-        return ArabicUtils.FormatArabicTimestamp(DateTime.Now.AddSeconds(61));
+        return ArabicUtils.FormatArabicTimestamp(DateTime.Now.AddSeconds(121));
     }
 
     private static void SaveLocalNoteInternal(SQLiteDatabase extraDb, int idsl, string note)
@@ -1103,7 +1220,7 @@ public sealed class DatabaseManager
         }
     }
 
-    // Ultra-fast indexed contact matching (eliminates ANR completely)
+    // Strict 1-to-1 global best-match contact linking (clamped 0..100, no duplicate auto-assignment)
     public ContactMatchResult ApplyContactLinks(List<(string Name, string Phone)> phoneContacts)
     {
         lock (_lock)
@@ -1112,17 +1229,17 @@ public sealed class DatabaseManager
             var byLast9 = new Dictionary<string, (string Name, string Phone)>();
             var uniqueContacts = new List<(string Name, string Phone, string[] Tokens)>();
             var seenPhone = new HashSet<string>();
-
             var tokenIndex = new Dictionary<string, List<int>>(StringComparer.Ordinal);
 
             foreach (var c in phoneContacts)
             {
                 string last9 = ArabicUtils.NormalizePhoneLast9(c.Phone);
-                if (string.IsNullOrEmpty(last9)) continue;
+                if (string.IsNullOrEmpty(last9) || !ArabicUtils.IsValidPhone(last9)) continue;
                 if (!byLast9.ContainsKey(last9)) byLast9[last9] = (c.Name, last9);
                 if (!seenPhone.Add(last9 + "|" + c.Name)) continue;
 
                 var tokens = ArabicUtils.TokenizeNameForMatch(c.Name);
+                if (tokens.Length == 0) continue;
                 int cIdx = uniqueContacts.Count;
                 uniqueContacts.Add((c.Name, last9, tokens));
 
@@ -1165,93 +1282,104 @@ public sealed class DatabaseManager
             }
 
             stats.TotalSubscribers = subscribers.Count;
-            var candidateIds = new HashSet<int>();
+            var assignedPhones = new HashSet<string>(StringComparer.Ordinal);
+            var resolved = new Dictionary<int, (string Name, string Phone, string MatchType, int Score)>();
+            var needNameMatch = new List<(int Id, string Name)>();
+
+            foreach (var s in subscribers)
+            {
+                existingExtras.TryGetValue(s.Id, out var ex);
+                if (ex.MatchType == "manual" && ArabicUtils.IsValidPhone(ex.CPhone))
+                {
+                    assignedPhones.Add(ArabicUtils.NormalizePhoneLast9(ex.CPhone));
+                    stats.MatchedByPhone++;
+                    continue;
+                }
+
+                string last9 = ArabicUtils.NormalizePhoneLast9(s.Phone);
+                if (ArabicUtils.IsValidPhone(s.Phone) && byLast9.TryGetValue(last9, out var exact))
+                {
+                    assignedPhones.Add(last9);
+                    resolved[s.Id] = (exact.Name, exact.Phone, "exact_phone", 100);
+                    stats.MatchedByPhone++;
+                }
+                else if (ArabicUtils.IsValidPhone(s.Phone))
+                {
+                    assignedPhones.Add(last9);
+                    resolved[s.Id] = ("", last9, "db_only", 100);
+                    stats.MatchedByPhone++;
+                }
+                else
+                {
+                    needNameMatch.Add((s.Id, s.Name));
+                }
+            }
+
+            var candidatePairs = new List<(int SubId, string ContactName, string Phone, double Score)>();
+            var candidateIdxSet = new HashSet<int>();
+
+            foreach (var s in needNameMatch)
+            {
+                var subTokens = ArabicUtils.TokenizeNameForMatch(s.Name);
+                if (subTokens.Length == 0) continue;
+
+                candidateIdxSet.Clear();
+                foreach (var st in subTokens)
+                {
+                    string key = st.Length >= 3 ? st.Substring(0, 3) : st;
+                    if (tokenIndex.TryGetValue(key, out var bucket))
+                    {
+                        foreach (int idx in bucket) candidateIdxSet.Add(idx);
+                    }
+                }
+
+                foreach (int idx in candidateIdxSet)
+                {
+                    var ct = uniqueContacts[idx];
+                    if (assignedPhones.Contains(ct.Phone)) continue;
+                    double sc = ArabicUtils.NameSimilarityFromTokens(subTokens, ct.Tokens);
+                    if (sc >= 0.62)
+                        candidatePairs.Add((s.Id, ct.Name, ct.Phone, sc));
+                }
+            }
+
+            foreach (var pair in candidatePairs.OrderByDescending(p => p.Score))
+            {
+                if (resolved.ContainsKey(pair.SubId)) continue;
+                if (assignedPhones.Contains(pair.Phone)) continue;
+
+                int pct = Math.Clamp((int)Math.Round(pair.Score * 100.0), 0, 100);
+                assignedPhones.Add(pair.Phone);
+                resolved[pair.SubId] = (pair.ContactName, pair.Phone, "suggested_name", pct);
+                stats.SuggestedByName++;
+            }
+
+            foreach (var s in needNameMatch)
+            {
+                if (!resolved.ContainsKey(s.Id))
+                {
+                    resolved[s.Id] = ("", "", "unlinked", 0);
+                    stats.Unlinked++;
+                }
+            }
 
             extraDb.BeginTransaction();
             try
             {
-                foreach (var s in subscribers)
+                foreach (var kv in resolved)
                 {
-                    existingExtras.TryGetValue(s.Id, out var ex);
-                    if (ex.MatchType == "manual" && !string.IsNullOrEmpty(ex.CPhone))
-                    {
-                        stats.MatchedByPhone++;
-                        continue;
-                    }
-
-                    string last9 = ArabicUtils.NormalizePhoneLast9(s.Phone);
-                    string matchedName = "";
-                    string matchedPhone = "";
-                    string matchType = "unlinked";
-                    int matchScore = 0;
-
-                    if (ArabicUtils.IsValidPhone(s.Phone) && byLast9.TryGetValue(last9, out var exact))
-                    {
-                        matchedName = exact.Name;
-                        matchedPhone = exact.Phone;
-                        matchType = "exact_phone";
-                        matchScore = 100;
-                        stats.MatchedByPhone++;
-                    }
-                    else if (ArabicUtils.IsValidPhone(s.Phone))
-                    {
-                        matchedName = "";
-                        matchedPhone = last9;
-                        matchType = "db_only";
-                        matchScore = 100;
-                        stats.MatchedByPhone++;
-                    }
-                    else
-                    {
-                        var subTokens = ArabicUtils.TokenizeNameForMatch(s.Name);
-                        candidateIds.Clear();
-                        foreach (var st in subTokens)
-                        {
-                            string key = st.Length >= 3 ? st.Substring(0, 3) : st;
-                            if (tokenIndex.TryGetValue(key, out var bucket))
-                            {
-                                foreach (int idx in bucket) candidateIds.Add(idx);
-                            }
-                        }
-
-                        double bestScore = 0;
-                        (string Name, string Phone) best = ("", "");
-                        foreach (int idx in candidateIds)
-                        {
-                            var ct = uniqueContacts[idx];
-                            double sc = ArabicUtils.NameSimilarityFromTokens(subTokens, ct.Tokens);
-                            if (sc > bestScore)
-                            {
-                                bestScore = sc;
-                                best = (ct.Name, ct.Phone);
-                            }
-                        }
-
-                        if (bestScore >= 0.48 && !string.IsNullOrEmpty(best.Phone))
-                        {
-                            matchedName = best.Name;
-                            matchedPhone = best.Phone;
-                            matchType = "suggested_name";
-                            matchScore = (int)Math.Round(bestScore * 100.0);
-                            stats.SuggestedByName++;
-                        }
-                        else
-                        {
-                            stats.Unlinked++;
-                        }
-                    }
-
-                    using var chk = extraDb.RawQuery("SELECT 1 FROM subscriber_extras WHERE idsl = ?", new[] { s.Id.ToString() });
+                    string sidStr = kv.Key.ToString();
+                    using var chk = extraDb.RawQuery("SELECT 1 FROM subscriber_extras WHERE idsl = ?", new[] { sidStr });
                     using var cv = new ContentValues();
-                    cv.Put("linked_contact_name", matchedName);
-                    cv.Put("linked_contact_phone", matchedPhone);
-                    cv.Put("match_type", matchType);
-                    cv.Put("match_score", matchScore);
+                    cv.Put("linked_contact_name", kv.Value.Name);
+                    cv.Put("linked_contact_phone", kv.Value.Phone);
+                    cv.Put("match_type", kv.Value.MatchType);
+                    cv.Put("match_score", Math.Clamp(kv.Value.Score, 0, 100));
                     if (chk.MoveToFirst())
-                        extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { s.Id.ToString() });
+                        extraDb.Update("subscriber_extras", cv, "idsl = ?", new[] { sidStr });
                     else
                     {
-                        cv.Put("idsl", s.Id);
+                        cv.Put("idsl", kv.Key);
                         cv.Put("custom_order", 0);
                         cv.Put("local_note", "");
                         extraDb.Insert("subscriber_extras", null, cv);
@@ -1265,19 +1393,11 @@ public sealed class DatabaseManager
         }
     }
 
-    private static int CycleKey(string yearStr, string monthStr)
-    {
-        int.TryParse(ArabicUtils.ToAsciiDigits(yearStr ?? "").Trim(), out int y);
-        int.TryParse(ArabicUtils.ToAsciiDigits(monthStr ?? "").Trim(), out int m);
-        if (y <= 0) return 0;
-        return y * 100 + Math.Clamp(m, 0, 99);
-    }
-
     private static int ParseCycleParam(string cycleStr)
     {
         if (string.IsNullOrWhiteSpace(cycleStr) || cycleStr == "all" || cycleStr == "current") return 0;
         var parts = cycleStr.Split('|');
-        if (parts.Length >= 2) return CycleKey(parts[0], parts[1]);
+        if (parts.Length >= 2) return ArabicUtils.CycleSortKey(parts[0], parts[1]);
         return 0;
     }
 
@@ -1297,6 +1417,7 @@ public sealed class DatabaseManager
             }
 
             var currentRows = new List<ReportRowItem>();
+            var currentColList = new List<CollectingRow>();
             var subProfileMap = new Dictionary<int, SubscriberProfile>();
             int currentCycleKey = 0;
             int currentYear = DateTime.Now.Year;
@@ -1330,7 +1451,7 @@ public sealed class DatabaseManager
                     {
                         currentYear = year;
                         currentMonth = month;
-                        currentCycleKey = CycleKey(year.ToString(), month);
+                        currentCycleKey = ArabicUtils.CycleSortKey(year, month);
                     }
 
                     if (st == "0")
@@ -1343,6 +1464,11 @@ public sealed class DatabaseManager
                     extrasMap.TryGetValue(id, out var ex);
                     int ord = ex.Order > 0 ? ex.Order : fallbackOrder;
                     fallbackOrder++;
+
+                    currentColList.Add(new CollectingRow
+                    {
+                        Id = id, Name = name, Village = vill, Bill = bill, Paid = paid, Remaining = rem, State = st
+                    });
 
                     currentRows.Add(new ReportRowItem
                     {
@@ -1387,8 +1513,34 @@ public sealed class DatabaseManager
                 }
             }
 
-            var settlements = LoadSettlementsInternal(extraDb);
-            long settlementTotal = settlements.Sum(s => (long)s.Amount);
+            var currentSettlements = SyncAndLoadSettlementsInternal(extraDb, currentColList, currentYear, currentMonth);
+            int selCycleKey = ParseCycleParam(req.SelectedCycle);
+
+            var cycleSetMap = new Dictionary<(int CycleKey, int SubId), SettlementEntry>();
+            using (var cs = extraDb.RawQuery("SELECT yearsl, mon_namesl, idsl, sub_name, village, kind, amount, note, created_at FROM cycle_settlements", null))
+            {
+                while (cs.MoveToNext())
+                {
+                    int cy = SafeInt(cs, 0);
+                    string cm = SafeStr(cs, 1).Trim();
+                    int sid = SafeInt(cs, 2);
+                    int ck = ArabicUtils.CycleSortKey(cy, cm);
+                    cycleSetMap[(ck, sid)] = new SettlementEntry
+                    {
+                        Year = cy,
+                        Month = cm,
+                        SubscriberId = sid,
+                        Name = SafeStr(cs, 3).Trim(),
+                        Village = SafeStr(cs, 4).Trim(),
+                        Kind = SafeStr(cs, 5) == "تسوية" ? "تسوية" : "مفصول",
+                        Amount = SafeInt(cs, 6),
+                        Note = SafeStr(cs, 7),
+                        CreatedAt = SafeStr(cs, 8)
+                    };
+                }
+            }
+
+            long settlementTotal = currentSettlements.Sum(s => (long)s.Amount);
             long netAfterDeduction = Math.Max(0, activeBillTotal - settlementTotal);
             double rateAfterDeduction = netAfterDeduction > 0
                 ? Math.Round((double)activeCollectedTotal * 100.0 / netAfterDeduction, 1)
@@ -1396,7 +1548,47 @@ public sealed class DatabaseManager
 
             if (req.ReportType == "settlements")
             {
-                var setRows = settlements.Select(s =>
+                List<SettlementEntry> sourceList;
+                string periodTxt;
+                long cycleActiveBill = activeBillTotal;
+                long cycleActiveCol = activeCollectedTotal;
+
+                if (req.SelectedCycle == "current" || selCycleKey == 0 || selCycleKey == currentCycleKey)
+                {
+                    sourceList = currentSettlements;
+                    periodTxt = $"الدورة الحالية: {currentMonth} / {currentYear}";
+                }
+                else if (req.SelectedCycle == "all")
+                {
+                    sourceList = cycleSetMap.Values
+                        .OrderByDescending(x => ArabicUtils.CycleSortKey(x.Year, x.Month))
+                        .ThenBy(x => x.SubscriberId)
+                        .ToList();
+                    periodTxt = "جميع الشهور (سجل المفصولين والتسوية)";
+                }
+                else
+                {
+                    sourceList = cycleSetMap
+                        .Where(kv => kv.Key.CycleKey == selCycleKey)
+                        .Select(kv => kv.Value)
+                        .ToList();
+                    var p = req.SelectedCycle.Split('|');
+                    periodTxt = p.Length >= 2 ? $"دورة شهر {p[1]} / {p[0]}" : req.SelectedCycle;
+
+                    if (p.Length >= 2)
+                    {
+                        using var ca = extraDb.RawQuery(
+                            "SELECT total_bill, total_collected FROM archive_months WHERE yearsl = ? AND mon_namesl = ? LIMIT 1",
+                            new[] { p[0], p[1] });
+                        if (ca.MoveToFirst())
+                        {
+                            cycleActiveBill = ca.IsNull(0) ? 0 : ca.GetLong(0);
+                            cycleActiveCol = ca.IsNull(1) ? 0 : ca.GetLong(1);
+                        }
+                    }
+                }
+
+                var setRows = sourceList.Select(s =>
                 {
                     subProfileMap.TryGetValue(s.SubscriberId, out var sp);
                     return new ReportRowItem
@@ -1404,6 +1596,8 @@ public sealed class DatabaseManager
                         SubscriberId = s.SubscriberId,
                         Name = !string.IsNullOrEmpty(s.Name) ? s.Name : (sp?.Name ?? s.SubscriberId.ToString()),
                         Village = !string.IsNullOrEmpty(s.Village) ? s.Village : (sp?.Village ?? ""),
+                        Year = s.Year,
+                        Month = s.Month,
                         Bill = s.Amount,
                         Paid = 0,
                         Remaining = s.Amount,
@@ -1419,27 +1613,31 @@ public sealed class DatabaseManager
                     setRows = setRows.Where(r => r.Village == req.Village).ToList();
 
                 setRows = ApplyReportSort(setRows, req.SortMode);
+                long setSum = setRows.Sum(r => (long)r.Bill);
+                long netForCycle = Math.Max(0, cycleActiveBill - setSum);
+                double rateForCycle = netForCycle > 0 ? Math.Round((double)cycleActiveCol * 100.0 / netForCycle, 1) : 0.0;
 
                 return new ReportResult
                 {
                     ReportType = "settlements",
                     Title = "تقرير المفصولين والتسوية",
-                    PeriodText = $"دورة {currentMonth}/{currentYear}",
+                    PeriodText = periodTxt,
+                    SelectedVillage = req.Village,
+                    SelectedCycle = req.SelectedCycle,
                     FixedHeaderSubtitle = (!string.IsNullOrEmpty(req.Village) && req.Village != "الكل") ? $"المنطقة: {req.Village}" : "جميع المناطق",
-                    TotalBill = setRows.Sum(r => (long)r.Bill),
+                    TotalBill = setSum,
                     TotalCollected = 0,
-                    TotalRemaining = setRows.Sum(r => (long)r.Bill),
+                    TotalRemaining = setSum,
                     TotalUsage = setRows.Sum(r => (long)r.Usage),
                     RowCount = setRows.Count,
-                    ActiveBillTotal = activeBillTotal,
-                    SettlementTotal = settlementTotal,
-                    NetBillAfterDeduction = netAfterDeduction,
-                    CollectionRateAfterDeduction = rateAfterDeduction,
+                    ActiveBillTotal = cycleActiveBill,
+                    SettlementTotal = setSum,
+                    NetBillAfterDeduction = netForCycle,
+                    CollectionRateAfterDeduction = rateForCycle,
                     Rows = setRows
                 };
             }
 
-            int selCycleKey = ParseCycleParam(req.SelectedCycle);
             bool wantCurrent = req.SelectedCycle == "current" || req.SelectedCycle == "all" || (selCycleKey > 0 && selCycleKey == currentCycleKey);
             bool wantArchives = req.ReportType == "single" || req.SelectedCycle == "all" || (selCycleKey > 0 && selCycleKey != currentCycleKey);
 
@@ -1448,7 +1646,9 @@ public sealed class DatabaseManager
             {
                 foreach (var r in currentRows)
                 {
-                    int ck = CycleKey(r.Year.ToString(), r.Month);
+                    int ck = ArabicUtils.CycleSortKey(r.Year, r.Month);
+                    if (cycleSetMap.TryGetValue((ck, r.SubscriberId), out var csHit))
+                        r.KindLabel = csHit.Kind;
                     dedup[(ck, r.SubscriberId)] = r;
                 }
             }
@@ -1472,7 +1672,7 @@ public sealed class DatabaseManager
                         int sid = SafeInt(cac, 1);
                         int ay = SafeInt(cac, 3);
                         string am = SafeStr(cac, 4).Trim();
-                        int ck = CycleKey(ay.ToString(), am);
+                        int ck = ArabicUtils.CycleSortKey(ay, am);
                         if (selCycleKey > 0 && ck != selCycleKey) continue;
                         if (dedup.ContainsKey((ck, sid))) continue;
 
@@ -1481,6 +1681,7 @@ public sealed class DatabaseManager
                         int rem = cac.IsNull(7) ? Math.Max(0, bill - paid) : cac.GetInt(7);
                         archReadMap.TryGetValue((archId, sid), out var rd);
                         extrasMap.TryGetValue(sid, out var ex);
+                        cycleSetMap.TryGetValue((ck, sid), out var csHit);
 
                         dedup[(ck, sid)] = new ReportRowItem
                         {
@@ -1496,6 +1697,7 @@ public sealed class DatabaseManager
                             CurrentReading = rd.Cur,
                             DateIso = ArabicUtils.ExtractIsoDate(SafeStr(cac, 10)),
                             State = string.IsNullOrEmpty(SafeStr(cac, 9).Trim()) ? "0" : SafeStr(cac, 9).Trim(),
+                            KindLabel = csHit?.Kind ?? "",
                             Note = ex.Note ?? "",
                             CustomOrder = ex.Order > 0 ? ex.Order : 999999,
                             Source = "الأرشيف"
@@ -1509,7 +1711,7 @@ public sealed class DatabaseManager
             if (req.ReportType == "single")
             {
                 query = query.Where(r => r.SubscriberId == req.SubscriberId)
-                             .OrderByDescending(r => CycleKey(r.Year.ToString(), r.Month));
+                             .OrderByDescending(r => ArabicUtils.CycleSortKey(r.Year, r.Month));
             }
             else
             {
@@ -1566,6 +1768,8 @@ public sealed class DatabaseManager
                 ReportType = req.ReportType,
                 Title = title,
                 PeriodText = periodText,
+                SelectedVillage = req.Village,
+                SelectedCycle = req.SelectedCycle,
                 FixedHeaderSubtitle = fixedSub,
                 TotalBill = finalRows.Sum(r => (long)r.Bill),
                 TotalCollected = finalRows.Sum(r => (long)r.Paid),
@@ -1586,7 +1790,7 @@ public sealed class DatabaseManager
     {
         return sortMode switch
         {
-            "id" => rows.OrderBy(r => r.SubscriberId).ThenByDescending(r => CycleKey(r.Year.ToString(), r.Month)).ToList(),
+            "id" => rows.OrderBy(r => r.SubscriberId).ThenByDescending(r => ArabicUtils.CycleSortKey(r.Year, r.Month)).ToList(),
             "name" => rows.OrderBy(r => r.Name, StringComparer.CurrentCulture).ToList(),
             "remaining_desc" => rows.OrderByDescending(r => r.Remaining).ThenBy(r => r.SubscriberId).ToList(),
             "paid_desc" => rows.OrderByDescending(r => r.Paid).ThenBy(r => r.SubscriberId).ToList(),
@@ -1649,7 +1853,7 @@ public sealed class DatabaseManager
         return fileName;
     }
 
-    public (bool Ok, string Message) ArchiveCurrentMonth(ArchiveActionRequest req)
+    public (bool Ok, string Message) ArchiveCurrentMonth()
     {
         lock (_lock)
         {
@@ -1670,7 +1874,7 @@ public sealed class DatabaseManager
                     if (totalSubs == 0)
                     {
                         year = SafeInt(c, 0);
-                        month = SafeStr(c, 1);
+                        month = SafeStr(c, 1).Trim();
                     }
                     totalSubs++;
                     string st = SafeStr(c, 4);
@@ -1774,34 +1978,7 @@ public sealed class DatabaseManager
             }
             finally { extraDb.EndTransaction(); }
 
-            if (req.ClearCurrentPayments || req.ClearCurrentReadings)
-            {
-                mainDb.BeginTransaction();
-                try
-                {
-                    if (req.ClearCurrentPayments)
-                    {
-                        mainDb.ExecSQL("UPDATE customers_collecting SET nullv = NULL, date = NULL, dev = arearssl");
-                        mainDb.ExecSQL("DELETE FROM customers_collecting_bydate");
-                    }
-                    if (req.ClearCurrentReadings)
-                    {
-                        mainDb.ExecSQL("UPDATE customers_reading SET now_vsl = COALESCE(nullv, now_vsl), nullv = NULL");
-                    }
-                    if (!string.IsNullOrWhiteSpace(req.NextMonth) && req.NextYear > 0)
-                    {
-                        using var cvCycle = new ContentValues();
-                        cvCycle.Put("yearsl", req.NextYear);
-                        cvCycle.Put("mon_namesl", req.NextMonth.Trim());
-                        mainDb.Update("customers_collecting", cvCycle, null, null);
-                        mainDb.Update("customers_reading", cvCycle, null, null);
-                    }
-                    mainDb.SetTransactionSuccessful();
-                }
-                finally { mainDb.EndTransaction(); }
-            }
-
-            return (true, $"تمت أرشفة دورة {month} / {year} بنجاح مع حفظ نسخة احتياطية");
+            return (true, $"تمت أرشفة دورة {month} / {year} بنجاح مع الحفاظ على جميع القيم الحالية");
         }
     }
 
@@ -1999,28 +2176,84 @@ public sealed class DatabaseManager
         }
     }
 
-    public (bool Ok, string Message) RestoreMainDatabaseFromFile(string tempFilePath)
+    public RestoreDbResult RestoreMainDatabaseFromFile(string tempFilePath)
     {
         lock (_lock)
         {
+            var result = new RestoreDbResult();
+            int incomingCycleKey = 0;
+            var incomingPrevMap = new Dictionary<int, (string Name, int Prev)>();
+
             try
             {
                 using var testDb = SQLiteDatabase.OpenDatabase(tempFilePath, null, DatabaseOpenFlags.OpenReadonly);
                 var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                using var c = testDb.RawQuery("SELECT name FROM sqlite_master WHERE type='table'", null);
-                while (c.MoveToNext()) tables.Add(SafeStr(c, 0));
+                using (var c = testDb.RawQuery("SELECT name FROM sqlite_master WHERE type='table'", null))
+                {
+                    while (c.MoveToNext()) tables.Add(SafeStr(c, 0));
+                }
 
                 if (!tables.Contains("customers_collecting") || !tables.Contains("customers_reading"))
-                    return (false, "الملف المختار لا يحتوي على جداول فاتورتي المطلوبة");
+                {
+                    result.Ok = false;
+                    result.Message = "الملف المختار لا يحتوي على جداول فاتورتي المطلوبة";
+                    return result;
+                }
+
+                using (var cr = testDb.RawQuery("SELECT idsl, namesl, yearsl, mon_namesl, now_vsl FROM customers_reading", null))
+                {
+                    while (cr.MoveToNext())
+                    {
+                        if (incomingCycleKey == 0)
+                            incomingCycleKey = ArabicUtils.CycleSortKey(SafeInt(cr, 2), SafeStr(cr, 3));
+                        incomingPrevMap[SafeInt(cr, 0)] = (SafeStr(cr, 1).Trim(), SafeInt(cr, 4));
+                    }
+                }
             }
             catch (Exception ex)
             {
-                return (false, "الملف ليس قاعدة بيانات SQLite صالحة: " + ex.Message);
+                result.Ok = false;
+                result.Message = "الملف ليس قاعدة بيانات SQLite صالحة: " + ex.Message;
+                return result;
             }
 
             string archiveNote = "";
             if (File.Exists(MainDbPath))
             {
+                try
+                {
+                    using var oldDb = SQLiteDatabase.OpenDatabase(MainDbPath, null, DatabaseOpenFlags.OpenReadonly);
+                    int oldCycleKey = 0;
+                    var oldEntered = new List<(int Id, string Name, int Entered)>();
+                    using (var co = oldDb.RawQuery("SELECT idsl, namesl, yearsl, mon_namesl, nullv FROM customers_reading WHERE nullv IS NOT NULL", null))
+                    {
+                        while (co.MoveToNext())
+                        {
+                            if (oldCycleKey == 0)
+                                oldCycleKey = ArabicUtils.CycleSortKey(SafeInt(co, 2), SafeStr(co, 3));
+                            oldEntered.Add((SafeInt(co, 0), SafeStr(co, 1).Trim(), SafeInt(co, 4)));
+                        }
+                    }
+
+                    if (oldEntered.Count > 0 && incomingCycleKey > oldCycleKey)
+                    {
+                        foreach (var item in oldEntered)
+                        {
+                            if (incomingPrevMap.TryGetValue(item.Id, out var inc) && inc.Prev != item.Entered)
+                            {
+                                result.ReadingConflicts.Add(new ReadingConflictItem
+                                {
+                                    SubscriberId = item.Id,
+                                    Name = !string.IsNullOrEmpty(inc.Name) ? inc.Name : item.Name,
+                                    LocalEnteredReading = item.Entered,
+                                    IncomingPrevReading = inc.Prev
+                                });
+                            }
+                        }
+                    }
+                }
+                catch { }
+
                 CreateAutoBackupInternal("نسخة تلقائية قبل Restore DB");
                 try
                 {
@@ -2040,15 +2273,17 @@ public sealed class DatabaseManager
 
             File.Copy(tempFilePath, MainDbPath, true);
             EnsureMainSchema();
-            return (true, "تم استعادة قاعدة البيانات بنجاح" + archiveNote);
+            result.Ok = true;
+            result.Message = "تم استعادة قاعدة البيانات بنجاح" + archiveNote;
+            return result;
         }
     }
 
-    public (bool Ok, string Message) RestoreBackupByName(string fileName)
+    public RestoreDbResult RestoreBackupByName(string fileName)
     {
         string safe = System.IO.Path.GetFileName(fileName);
         string path = System.IO.Path.Combine(BackupsDir, safe);
-        if (!File.Exists(path)) return (false, "ملف النسخة الاحتياطية غير موجود");
+        if (!File.Exists(path)) return new RestoreDbResult { Ok = false, Message = "ملف النسخة الاحتياطية غير موجود" };
         return RestoreMainDatabaseFromFile(path);
     }
 

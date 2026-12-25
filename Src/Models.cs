@@ -21,7 +21,7 @@ public sealed class CollectingRow
     public string LinkedContactName { get; set; } = "";
     public string LinkedContactPhone { get; set; } = "";
     public string MatchType { get; set; } = "unlinked"; // exact_phone | manual | db_only | suggested_name | unlinked
-    public int MatchScore { get; set; } = 0; // 0..100
+    public int MatchScore { get; set; } = 0; // strictly 0..100
     public int PrevReading { get; set; }
     public int? CurrentReading { get; set; }
 
@@ -84,6 +84,23 @@ public sealed class SettlementEntry
     public int Amount { get; set; }
     public string Note { get; set; } = "";
     public string CreatedAt { get; set; } = "";
+    public int Year { get; set; }
+    public string Month { get; set; } = "";
+}
+
+public sealed class ReadingConflictItem
+{
+    public int SubscriberId { get; set; }
+    public string Name { get; set; } = "";
+    public int LocalEnteredReading { get; set; }
+    public int IncomingPrevReading { get; set; }
+}
+
+public sealed class RestoreDbResult
+{
+    public bool Ok { get; set; }
+    public string Message { get; set; } = "";
+    public List<ReadingConflictItem> ReadingConflicts { get; set; } = new();
 }
 
 public sealed class AppSettingsModel
@@ -99,6 +116,7 @@ public sealed class AppSettingsModel
     public string SupervisorPhones { get; set; } = "";
     public bool ArabicDigits { get; set; } = false;
     public bool AllowEditData { get; set; } = true;
+    public bool EnableFastScroll { get; set; } = false;
 }
 
 public sealed class ArchiveMonthSummary
@@ -215,6 +233,8 @@ public sealed class ReportResult
     public string ReportType { get; set; } = "all";
     public string Title { get; set; } = "";
     public string PeriodText { get; set; } = "";
+    public string SelectedVillage { get; set; } = "الكل";
+    public string SelectedCycle { get; set; } = "current";
     public string FixedHeaderSubtitle { get; set; } = "";
     public long TotalBill { get; set; }
     public long TotalCollected { get; set; }
@@ -256,12 +276,4 @@ public sealed class UpdatePhoneRequest
     public string ContactName { get; set; } = "";
     public string MatchType { get; set; } = "manual";
     public bool SaveToMainDb { get; set; } = false;
-}
-
-public sealed class ArchiveActionRequest
-{
-    public bool ClearCurrentPayments { get; set; } = false;
-    public bool ClearCurrentReadings { get; set; } = false;
-    public string NextMonth { get; set; } = "";
-    public int NextYear { get; set; } = 0;
 }
